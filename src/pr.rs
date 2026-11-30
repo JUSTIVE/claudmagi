@@ -94,9 +94,20 @@ fn again_after(pr: Option<&Pr>) -> Duration {
 /// Workers fetching in parallel. A `gh pr view` is a second of waiting on the
 /// network, so a board with ten PRs fills in three seconds instead of twelve.
 const WORKERS: usize = 3;
-/// PRs kept per session. A ticket can have several (#63), but a transcript
-/// that has wandered past this many is no longer describing one lane's work.
-pub const MAX_PER_SESSION: usize = 4;
+/// PRs kept per session, newest first. A ticket can have several (#63),
+/// but a transcript that has wandered past this many is no longer
+/// describing one lane's work.
+///
+/// Four was set when every number came out of prose, where the risk is a
+/// session drifting onto somebody else's work. A declaration cannot drift
+/// (see [`declared`]), and one `/newwork` run over a ticket's sub-tickets
+/// opens a PR per sub-ticket plus the stacked BE/FE pairs — the run on
+/// DEV-6533's five sub-tickets opened **eight** (#261), so four was below
+/// the size of one ordinary batch and cut it in half. Of 122 sessions that
+/// have ever opened a pull request here, 120 opened eight or fewer; the
+/// two that did not are long-lived sessions that babysit a merge queue for
+/// days, and trimming those to their newest eight is what the cap is for.
+pub const MAX_PER_SESSION: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PrRef {
@@ -341,8 +352,9 @@ pub fn scan_from(path: &Path, repo: &str, since: u64, from: u64) -> (Vec<u32>, u
     let mut found: Vec<u32> = Vec::new();
     for line in text.lines() {
         // Cheap gate: parsing every record is the expensive part, and almost
-        // no line mentions a PR.
-        if !line.contains(&needle) {
+        // no line mentions a PR. A declaration is matched by its own type as
+        // well, so one that ever stops carrying the url still counts.
+        if !line.contains(&needle) && !line.contains(DECLARATION) {
             continue;
         }
         // A PR from before the tab turned to new work is not this work's (#74).
@@ -350,6 +362,12 @@ pub fn scan_from(path: &Path, repo: &str, since: u64, from: u64) -> (Vec<u32>, u
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        // Claude Code says outright which pull requests a session opened, so
+        // take its word before going looking in the prose (#261).
+        if let Some(number) = declared(&v, repo) {
+            found.push(number);
+            continue;
+        }
         // And something the session itself said or did, rather than a copy of
         // what was handed to it (#152).
         if !spoken(&v) {
@@ -368,6 +386,40 @@ pub fn scan_from(path: &Path, repo: &str, since: u64, from: u64) -> (Vec<u32>, u
     found.sort_unstable();
     found.dedup();
     (found, offset)
+}
+
+/// The record Claude Code writes for itself when a session opens a pull
+/// request (#261).
+///
+/// Everything else here is inference: the board reads the prose a session
+/// wrote and decides whether the session sounds like the author. That gets
+/// a long way, and it kept needing rules — not the request blob (#152), not
+/// a command's output (#240), not before the tab turned (#74) — because
+/// prose about a pull request and prose by its author read the same.
+///
+/// This record is not inference. Claude Code writes one line per pull
+/// request it opens, naming the number, the repository and the session:
+///
+/// ```json
+/// {"type":"pr-link","sessionId":"77cfa4ef-…","prNumber":11647,
+///  "prRepository":"cookieplace/crepe","prUrl":"https://github.com/…/11647",
+///  "timestamp":"2026-11-30T01:56:19.060Z"}
+/// ```
+///
+/// Measured over every transcript on this machine: 7,397 of them across 122
+/// sessions, back to 2026-10-14, and **every one** carries the session id of
+/// the transcript it is in. A session that opens no pull requests has none,
+/// so it is not noise that has to be filtered down to the author — it is
+/// only ever written by the author.
+///
+/// The repository is still checked. A session sitting in one checkout can
+/// open a pull request in another, and that one belongs on the other lane.
+fn declared(v: &serde_json::Value, repo: &str) -> Option<u32> {
+    let is = |k: &str, want: &str| v.get(k).and_then(|x| x.as_str()) == Some(want);
+    if !is("type", "pr-link") || !is("prRepository", repo) {
+        return None;
+    }
+    v.get("prNumber").and_then(|n| n.as_u64()).and_then(|n| u32::try_from(n).ok())
 }
 
 /// Whether a block of a turn is the session's own — what it said, what it
@@ -428,6 +480,9 @@ pub fn line_millis(line: &str) -> Option<u64> {
 pub fn in_context(line: &str, since: u64) -> bool {
     since == 0 || line_millis(line).is_none_or(|at| at >= since)
 }
+
+/// The record type [`declared`] reads, as it appears in the raw line.
+const DECLARATION: &str = "\"pr-link\"";
 
 /// Whether a transcript record is one of the session's own turns (#152).
 ///
@@ -915,6 +970,89 @@ mod tests {
         assert_eq!(scan(&[said.clone()]), vec![11500], "the session said what it made");
         assert_eq!(scan(&[ran.clone()]), vec![11501], "and a command it ran is something it did");
         assert_eq!(scan(&[printed, said, ran]), vec![11500, 11501], "the listing alone is dropped");
+    }
+
+    /// Claude Code says which pull requests a session opened, and saying so
+    /// is not the same as sounding like it (#261).
+    ///
+    /// The run on DEV-6533's five sub-tickets opened eight pull requests and
+    /// the board drew none of them. Its transcript names them 71 times — in
+    /// `pr-link` records, in the merge queue's own records, in the request
+    /// blob — and not once in a sentence the session wrote, which is the
+    /// only place the board was looking. Working from prose means the board
+    /// can only see the sessions that happen to narrate.
+    #[test]
+    fn a_pull_request_the_session_declared_is_its_work_even_in_silence() {
+        let link = |n: u32| format!("https://github.com/cookieplace/crepe/pull/{n}");
+        let declared = |n: u32, repo: &str| {
+            format!(
+                r#"{{"type":"pr-link","sessionId":"s","prNumber":{n},"prRepository":"{repo}","prUrl":"{}","timestamp":"2026-11-30T01:56:19.060Z"}}"#,
+                link(n)
+            )
+        };
+        // Not a word of prose anywhere in it.
+        assert_eq!(scan(&[declared(11647, "cookieplace/crepe")]), vec![11647]);
+
+        // A session in one checkout can open a pull request in another, and
+        // that one belongs on the other lane.
+        assert_eq!(
+            scan(&[declared(9, "cookieplace/crepe-image-processor")]),
+            Vec::<u32>::new(),
+            "another repository's pull request is not this lane's"
+        );
+
+        // The declaration stands beside the prose rather than replacing it:
+        // a session can still name a pull request it did not open itself.
+        let said = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":{}}}]}}}}"#,
+            serde_json::to_string(&format!("rebased onto {}", link(11500))).unwrap()
+        );
+        assert_eq!(scan(&[declared(11647, "cookieplace/crepe"), said]), vec![11500, 11647]);
+
+        // And everything the prose is filtered for still holds: a command's
+        // output naming a `pr-link` of somebody else's is not a declaration,
+        // because it is not one of these records (#240).
+        let printed = format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","content":{}}}]}}}}"#,
+            serde_json::to_string(&format!("grep found: {{\"type\":\"pr-link\",\"prNumber\":11383}} {}", link(11383)))
+                .unwrap()
+        );
+        assert_eq!(scan(&[printed]), Vec::<u32>::new(), "a record a command printed is not a record");
+    }
+
+    /// A batch opens more pull requests than one lane used to be allowed
+    /// (#261): the cap was four, and the DEV-6533 run made eight.
+    #[test]
+    fn a_whole_batch_of_a_sessions_pull_requests_fits_on_its_lane() {
+        let dir = std::env::temp_dir().join(format!("claudmagi-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("batch.jsonl");
+        let line = |n: u32| {
+            format!(
+                r#"{{"type":"pr-link","sessionId":"s","prNumber":{n},"prRepository":"cookieplace/crepe","prUrl":"https://github.com/cookieplace/crepe/pull/{n}"}}"#
+            )
+        };
+        let batch: Vec<String> = (11646..=11653).map(line).collect();
+        std::fs::write(&path, format!("{}\n", batch.join("\n"))).unwrap();
+
+        let tracker = Tracker::default();
+        tracker.repos.lock().unwrap().insert("/w".into(), Some("cookieplace/crepe".into()));
+        let got: Vec<u32> =
+            tracker.resolve("s", "/w", Some(path.as_path()), 0).iter().map(|r| r.number).collect();
+        assert_eq!(got, (11646..=11653).collect::<Vec<u32>>(), "a whole batch stands");
+
+        // Past that the newest are the ones kept, which is what the cap is
+        // for: a session that babysits a queue for days accumulates.
+        let mut many = batch;
+        many.extend((11700..=11705).map(line));
+        std::fs::write(&path, format!("{}\n", many.join("\n"))).unwrap();
+        let tracker = Tracker::default();
+        tracker.repos.lock().unwrap().insert("/w".into(), Some("cookieplace/crepe".into()));
+        let got: Vec<u32> =
+            tracker.resolve("s", "/w", Some(path.as_path()), 0).iter().map(|r| r.number).collect();
+        assert_eq!(got.len(), MAX_PER_SESSION);
+        assert_eq!(got.last(), Some(&11705), "and the newest is among them");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The scan reads forward and keeps what it read (#240). A session
