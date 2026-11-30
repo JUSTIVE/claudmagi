@@ -173,19 +173,21 @@ pub fn keyed_groups(model: &BoardModel, agents: usize) -> Vec<(String, String, V
                 }
                 fresh
             };
-            // Pull requests in the order they were opened, except that the
-            // ones that have landed go behind the ones that have not (#262).
-            // A merged pull request is the only state the board draws that
-            // nothing further can happen to — it cannot fail, it cannot be
-            // asked for, it is the only one that can be put away (#194) —
-            // and a batch of sub-tickets leaves most of its lane merged
-            // while one or two are still moving (#261). Sorting rather than
-            // hiding: the work is still this session's, it is just done.
-            for landed in [false, true] {
+            // Pull requests in the order they were opened, in three tiers:
+            // the ones waiting on a person at the front (#263), then the
+            // ones getting on with it, then the ones that have landed
+            // (#262). A merged pull request is the only state the board
+            // draws that nothing further can happen to — it cannot fail, it
+            // cannot be asked for, it is the only one that can be put away
+            // (#194) — and a batch of sub-tickets leaves most of its lane
+            // merged while one or two still want something (#261). Sorting
+            // rather than hiding: the work is still this session's, and
+            // inside each tier the order it was opened in survives.
+            for tier in 0..=2 {
                 for &i in &members {
                     let info = &model.chips[i].info;
                     for (k, p) in info.prs.iter().enumerate() {
-                        if (p.look() == crate::pr::Look::Merged) == landed && once(p.url()) {
+                        if pr_rank(p) == tier && once(p.url()) {
                             tiles.push(Kind::Pr(i, k));
                         }
                     }
@@ -481,35 +483,57 @@ fn tile_id(key: &TileKey, size: TileSize) -> String {
 /// Whether a tile is waiting on a person: a session that needs an answer,
 /// a pull request whose checks failed and have finished failing (#235), one
 /// review has signed off and is only waiting to be let in (#226), and one
-/// nobody has been asked to look at (#218). It is one question so that the two ways the board says it —
-/// the sign in the corner (#219) and the wide tile (#216) — can never
-/// disagree.
+/// nobody has been asked to look at (#218). It is one question so that the
+/// **three** ways the board says it — the sign in the corner (#219), the
+/// wide tile (#216) and where the tile stands in its group (#263) — can
+/// never disagree.
 fn wants_me(key: &TileKey, model: &BoardModel) -> bool {
     match key {
         TileKey::Session(id) => model.live().any(|c| c.info.session_id == *id && c.info.phase() == Phase::NeedsUser),
-        TileKey::Pr(_) => pr_of(model, key).is_some_and(|p| {
-            use crate::pr::Look;
-            // Checks in flight: the answer is not in yet, so neither is your
-            // turn (#235). The tile is already wearing the busy colour.
-            if p.running() {
-                return false;
-            }
-            match p.look() {
-                // Red checks are nobody else's to fix.
-                Look::Failing => true,
-                // Signed off and open: nobody else is going to press the
-                // button (#226) — unless it is stacked, where the button
-                // belongs to the pull request underneath (#227), or
-                // auto-merge is on, where nobody has to press it (#239).
-                Look::Open => p.unasked() || (p.approved && !p.stacked && !p.auto),
-                // Going in by itself (#231), already in, abandoned, or not
-                // asking yet. A landed pull request can still be put away
-                // (#194), but that is a right-click when it suits you
-                // rather than something the board asks for (#232).
-                Look::Merging | Look::Merged | Look::Closed | Look::Draft => false,
-            }
-        }),
+        TileKey::Pr(_) => pr_of(model, key).is_some_and(pr_wants_me),
         _ => false,
+    }
+}
+
+/// The pull request half of [`wants_me`], asked of the pull request itself
+/// so that the group's order can ask it without a tile to look up (#263).
+fn pr_wants_me(p: &crate::pr::Pr) -> bool {
+    use crate::pr::Look;
+    // Checks in flight: the answer is not in yet, so neither is your turn
+    // (#235). The tile is already wearing the busy colour.
+    if p.running() {
+        return false;
+    }
+    match p.look() {
+        // Red checks are nobody else's to fix.
+        Look::Failing => true,
+        // Signed off and open: nobody else is going to press the button
+        // (#226) — unless it is stacked, where the button belongs to the
+        // pull request underneath (#227), or auto-merge is on, where nobody
+        // has to press it (#239).
+        Look::Open => p.unasked() || (p.approved && !p.stacked && !p.auto),
+        // Going in by itself (#231), already in, abandoned, or not asking
+        // yet. A landed pull request can still be put away (#194), but that
+        // is a right-click when it suits you rather than something the
+        // board asks for (#232).
+        Look::Merging | Look::Merged | Look::Closed | Look::Draft => false,
+    }
+}
+
+/// Where a pull request stands among its group's: the ones wanting a person
+/// first, then the ones getting on with it, then the ones that have landed
+/// (#262, #263).
+///
+/// Three tiers rather than a sort, so that **inside** each tier the order a
+/// lane was opened in survives — a stack reads bottom-up and shuffling it
+/// by state would lose that.
+fn pr_rank(p: &crate::pr::Pr) -> u8 {
+    if pr_wants_me(p) {
+        0
+    } else if p.look() == crate::pr::Look::Merged {
+        2
+    } else {
+        1
     }
 }
 
@@ -1805,6 +1829,45 @@ mod tests {
                 _ => None,
             });
         assert_eq!(first.as_deref(), Some(going.as_str()), "a pull request on its way in is not done");
+    }
+
+    /// And the ones waiting on a person come first of all (#263). The
+    /// board already decides that once, for the sign in the corner and the
+    /// width of the tile; the order is the third place it is said, out of
+    /// the same answer, so the three can never disagree.
+    #[test]
+    fn what_wants_a_person_leads_its_group_whenever_it_was_opened() {
+        use crate::pr::{Look, Pr};
+        let mut s = SessionInfo::synthetic(1, "S-1", Phase::Working);
+        // Opened in this order: out for review, landed, red, signed off and
+        // nobody pressing, out for review again.
+        let reviewing = |n: u32| Pr::synthetic(n, Look::Open);
+        let approved = Pr { approved: true, ..Pr::synthetic(4, Look::Open) };
+        s.prs = vec![reviewing(1), Pr::synthetic(2, Look::Merged), Pr::synthetic(3, Look::Failing), approved, reviewing(5)];
+        let url: Vec<String> = s.prs.iter().map(|p| p.url()).collect();
+        let model = board_of(vec![s]);
+
+        let shown: Vec<String> = groups(&model, DEFAULT_AGENTS)
+            .into_iter()
+            .flat_map(|(_, kinds)| kinds)
+            .filter_map(|k| match TileKey::of(&k, &model) {
+                Some(TileKey::Pr(u)) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![url[2].clone(), url[3].clone(), url[0].clone(), url[4].clone(), url[1].clone()],
+            "red and signed-off lead, the two out for review keep the middle in the order they were opened, landed last"
+        );
+
+        // The order says exactly what the corner says: the leading tiles are
+        // the ones wearing the bang, and no tile behind them wears it.
+        let leading: Vec<bool> = shown
+            .iter()
+            .map(|u| shows_in(&model, inks(), DEFAULT_AGENTS, &TileKey::Pr(u.clone())).expect("on the board").front.bang)
+            .collect();
+        assert_eq!(leading, vec![true, true, false, false, false], "the sign and the order never disagree");
     }
 
     /// What is waiting on a person is twice as wide: a session that needs an
