@@ -173,13 +173,26 @@ pub fn keyed_groups(model: &BoardModel, agents: usize) -> Vec<(String, String, V
                 }
                 fresh
             };
-            for &i in &members {
-                let info = &model.chips[i].info;
-                for (k, p) in info.prs.iter().enumerate() {
-                    if once(p.url()) {
-                        tiles.push(Kind::Pr(i, k));
+            // Pull requests in the order they were opened, except that the
+            // ones that have landed go behind the ones that have not (#262).
+            // A merged pull request is the only state the board draws that
+            // nothing further can happen to — it cannot fail, it cannot be
+            // asked for, it is the only one that can be put away (#194) —
+            // and a batch of sub-tickets leaves most of its lane merged
+            // while one or two are still moving (#261). Sorting rather than
+            // hiding: the work is still this session's, it is just done.
+            for landed in [false, true] {
+                for &i in &members {
+                    let info = &model.chips[i].info;
+                    for (k, p) in info.prs.iter().enumerate() {
+                        if (p.look() == crate::pr::Look::Merged) == landed && once(p.url()) {
+                            tiles.push(Kind::Pr(i, k));
+                        }
                     }
                 }
+            }
+            for &i in &members {
+                let info = &model.chips[i].info;
                 for (k, r) in info.prs_unanswered.iter().enumerate() {
                     if once(r.url()) {
                         tiles.push(Kind::Unanswered(i, k));
@@ -1746,6 +1759,52 @@ mod tests {
             .collect();
         assert!(keys.contains(&TileKey::Pr(pr.url())), "the pull request is drawn");
         assert!(keys.contains(&TileKey::Page(page)), "and so is the page it published");
+    }
+
+    /// A pull request that has landed goes behind the ones that have not
+    /// (#262). A `/newwork` batch leaves most of its lane merged while one
+    /// or two are still moving (#261), and reading it oldest-first put the
+    /// finished half in front of the half that still wants something.
+    #[test]
+    fn a_pull_request_that_landed_stands_behind_the_ones_still_going() {
+        use crate::pr::{Look, Pr};
+        let mut s = SessionInfo::synthetic(1, "S-1", Phase::Working);
+        // The order they were opened in: two landed, then one failing and
+        // one open, then another landed.
+        let looks = [Look::Merged, Look::Merged, Look::Failing, Look::Open, Look::Merged];
+        s.prs = looks.iter().enumerate().map(|(n, &l)| Pr::synthetic(n as u32 + 1, l)).collect();
+        let urls: Vec<String> = s.prs.iter().map(|p| p.url()).collect();
+        let model = board_of(vec![s]);
+
+        let shown: Vec<String> = groups(&model, DEFAULT_AGENTS)
+            .into_iter()
+            .flat_map(|(_, kinds)| kinds)
+            .filter_map(|k| match TileKey::of(&k, &model) {
+                Some(TileKey::Pr(u)) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown.len(), looks.len(), "every pull request is still drawn, none hidden");
+        assert_eq!(
+            shown,
+            vec![urls[2].clone(), urls[3].clone(), urls[0].clone(), urls[1].clone(), urls[4].clone()],
+            "the two still going come first, and the three that landed keep their own order behind them"
+        );
+
+        // Being in the queue is not having landed: it is the one state that
+        // is still on its way in (#233), so it stays in front.
+        let mut s = SessionInfo::synthetic(1, "S-1", Phase::Working);
+        s.prs = vec![Pr::synthetic(1, Look::Merged), Pr::synthetic(2, Look::Merging)];
+        let going = s.prs[1].url();
+        let model = board_of(vec![s]);
+        let first = groups(&model, DEFAULT_AGENTS)
+            .into_iter()
+            .flat_map(|(_, kinds)| kinds)
+            .find_map(|k| match TileKey::of(&k, &model) {
+                Some(TileKey::Pr(u)) => Some(u),
+                _ => None,
+            });
+        assert_eq!(first.as_deref(), Some(going.as_str()), "a pull request on its way in is not done");
     }
 
     /// What is waiting on a person is twice as wide: a session that needs an
