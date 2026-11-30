@@ -7,12 +7,14 @@ mod logos;
 mod made;
 mod mac;
 mod model;
+mod newwork;
 mod pr;
 mod ink;
 mod settings;
 mod sources;
 mod theme;
 mod ticket;
+mod todo;
 mod ui;
 mod usage;
 mod zoom;
@@ -85,6 +87,51 @@ fn main() -> ExitCode {
                 }
                 println!("{} unread", notes.len());
             }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // The queue, from the terminal, for the same reason `--inbox` exists
+    // (#264): the one way to see what Linear is actually answering.
+    if args.iter().any(|a| a == "--todo") {
+        match todo::fetch() {
+            Ok(list) if list.is_empty() => println!("nothing waiting"),
+            Ok(list) => {
+                for t in &list {
+                    println!("{:<12} {:<10} {:<16} {}", t.key, t.status.map(|s| s.short()).unwrap_or("?"), t.state_name, t.title);
+                }
+                println!("{} not started", list.len());
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // What `newwork` on a queued tile would run, and where (#265): the one
+    // way to see the settings' command and directory table actually
+    // applied, as `--inbox` is for the key. With `--dry` it only prints.
+    if let Some(i) = args.iter().position(|a| a == "--newwork") {
+        let key = args.get(i + 1).cloned().unwrap_or_default().to_ascii_uppercase();
+        let rules = settings::Settings::load().newwork;
+        if key.is_empty() {
+            eprintln!("usage: --newwork <TICKET> [--dry]");
+            return ExitCode::FAILURE;
+        }
+        println!("{:<12} {}", key, newwork::dir_of(&key, &rules));
+        println!("{:<12} {}", "", newwork::command_of(&key, &rules));
+        if args.iter().any(|a| a == "--dry") {
+            print!("{}", newwork::config_yaml(&key, &rules));
+            return ExitCode::SUCCESS;
+        }
+        match newwork::start(&key, &rules) {
+            Ok(command) => println!("→ warp: {command}"),
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;

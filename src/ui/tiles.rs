@@ -24,7 +24,7 @@ use crate::ink;
 use crate::logos::Mark;
 use crate::model::{BoardModel, ChipState, Phase, SessionInfo};
 use crate::theme::{self, Palette, Rgba};
-use crate::ui::state::{Board, STATUS_H, TileMenu, Ui};
+use crate::ui::state::{Board, DetachQuietly, MenuItem, STATUS_H, Tab, TileMenu, Ui};
 
 /// A small tile's side and the gutter after it, in design px: a session is
 /// a medium tile, two of them and the gutter a side.
@@ -220,6 +220,45 @@ pub fn keyed_groups(model: &BoardModel, agents: usize) -> Vec<(String, String, V
         .collect()
 }
 
+/// The queue's groups (#264): what Linear says is yours and has not begun,
+/// nearest-to-begun first — what is queued up (`todo`) before what is
+/// merely parked (`backlog`) — and inside each the order Linear gave,
+/// newest first.
+///
+/// Grouped by the **canonical** status rather than the team's own name for
+/// it: the teams here call one and the same state `Backlog`, `📂 할 일` and
+/// `Todo`, and three headings for two states would say nothing. The team's
+/// own word is still on each tile's foot, where it is the one thing the
+/// heading does not already say.
+pub fn todo_groups(todo: &[crate::ticket::Ticket], model: &BoardModel) -> Vec<(String, String, Vec<TileKey>)> {
+    use crate::ticket::Status;
+    const ORDER: [Status; 2] = [Status::Todo, Status::Backlog];
+    ORDER
+        .iter()
+        .filter_map(|&status| {
+            let keys: Vec<TileKey> = todo
+                .iter()
+                .filter(|t| t.status == Some(status))
+                .filter(|t| !on_the_board(model, &t.key))
+                .map(|t| TileKey::Todo(t.key.clone()))
+                .collect();
+            let title = status.short().to_lowercase();
+            (!keys.is_empty()).then(|| (title.clone(), title, keys))
+        })
+        .collect()
+}
+
+/// Whether the board is already drawing this ticket, in which case it is
+/// not waiting to be picked up whatever column Linear has it in (#264).
+///
+/// `DEV-6533` is why: Linear still called it `Backlog` while a session on
+/// this machine had eight pull requests open against it. A running session
+/// is the stronger word; a workflow state is only as current as the last
+/// person to drag it.
+fn on_the_board(model: &BoardModel, key: &str) -> bool {
+    model.live().any(|c| c.info.ticket.as_ref().is_some_and(|t| t.key == key))
+}
+
 /// How many small tiles wide every group is: narrow — one medium tile, so
 /// groups of one or two things stand close — unless some group holds more
 /// than two medium tiles' worth, which would make it a tall column (#173),
@@ -262,6 +301,16 @@ const MAX_PER_ROW: usize = 4;
 pub fn groups_per_row(room: f32, columns: usize) -> usize {
     let (group, gap) = (group_width(columns), GROUP_GAP);
     (((room + gap) / (group + gap)).floor() as usize).clamp(1, MAX_PER_ROW)
+}
+
+/// How many small tiles wide the queue's one group is: as many as the
+/// window holds, in whole medium tiles, and never fewer than a wide tile's
+/// two (#264). The board's groups are columns, one per piece of work
+/// (#173); a queue is a single list, so its group is the row itself and the
+/// tiles wrap inside it.
+pub fn across(room: f32) -> usize {
+    let whole = (((room + GAP) / (UNIT + GAP)).floor() as usize).max(WIDE);
+    whole - whole % 2
 }
 
 /// One group's width in design px, `columns` small tiles across.
@@ -420,6 +469,8 @@ pub enum TileKey {
     Pr(String),
     Unanswered(String),
     Page(String),
+    /// A Linear ticket on the queue page, which no session is on (#264).
+    Todo(String),
 }
 
 impl TileKey {
@@ -443,6 +494,7 @@ impl TileKey {
             TileKey::Pr(u) => format!("p-{u}"),
             TileKey::Unanswered(u) => format!("u-{u}"),
             TileKey::Page(u) => format!("g-{u}"),
+            TileKey::Todo(k) => format!("t-{k}"),
         }
     }
 
@@ -598,10 +650,21 @@ enum Press {
     Link { label: String, first: Option<String>, then: Option<String>, what: &'static str },
 }
 
-/// The pull request a tile is of, if it is one that can be put away (#194).
-fn landed(b: &Board, key: &TileKey) -> Option<(String, String)> {
-    let TileKey::Pr(url) = key else { return None };
-    b.model.live().flat_map(|c| c.info.prs.iter()).find(|p| p.url() == *url).filter(|p| can_put_away(p)).map(|p| (p.url(), p.label()))
+/// What a right-click on a tile offers, if anything (#194, #265): a landed
+/// pull request can be put away, and a ticket nobody has started can be
+/// started.
+fn menu_of(b: &Board, key: &TileKey) -> Option<(String, MenuItem)> {
+    match key {
+        TileKey::Pr(url) => {
+            let p = b.model.live().flat_map(|c| c.info.prs.iter()).find(|p| p.url() == *url).filter(|p| can_put_away(p))?;
+            Some((p.label(), MenuItem::PutAway(p.url())))
+        }
+        TileKey::Todo(k) => {
+            let t = b.todo.iter().find(|t| t.key == *k)?;
+            Some((t.label(), MenuItem::NewWork(t.key.clone())))
+        }
+        _ => None,
+    }
 }
 
 fn press_of(b: &Board, key: &TileKey) -> Option<Press> {
@@ -624,6 +687,12 @@ fn press_of(b: &Board, key: &TileKey) -> Option<Press> {
             let a = infos().flat_map(|i| i.artifacts.iter()).find(|a| a.url() == *u)?;
             Press::Link { label: a.label(), first: None, then: Some(a.url()), what: "page" }
         }
+        // Where the board's issue tile goes: the app first, the web after
+        // (#60).
+        TileKey::Todo(k) => {
+            let t = b.todo.iter().find(|t| t.key == *k)?;
+            Press::Link { label: t.label(), first: t.app_url(), then: t.url(), what: "Linear issue" }
+        }
     })
 }
 
@@ -640,7 +709,29 @@ fn inks_of(b: &Board) -> Inks {
 
 /// What the tile `key` shows, or `None` once it is no longer on the board.
 fn shows(b: &Board, key: &TileKey) -> Option<Shows> {
+    // The queue's tickets are nobody's session, so they are not in the
+    // model at all — but they are drawn as the board's own issue tiles
+    // are, out of the one function both ask (#264).
+    if let TileKey::Todo(k) = key {
+        return b.todo.iter().find(|t| t.key == *k).map(|t| ticket_shows(t, inks_of(b)));
+    }
     shows_in(&b.model, inks_of(b), b.settings.agents(), key)
+}
+
+/// A Linear ticket as a tile: the key large, the title under it, and the
+/// team's own name for the state at its foot.
+///
+/// One function for both pages, so a ticket reads the same whether a
+/// session is on it or it is still waiting to be picked up (#264).
+fn ticket_shows(t: &crate::ticket::Ticket, inks: Inks) -> Shows {
+    let (fill, ink) = inks.on(ink::floor_color(ink::ticket_color(t, inks.pal), inks.pal));
+    let state = if t.state_name.is_empty() {
+        t.status.map(|st| st.short().to_lowercase()).unwrap_or_default()
+    } else {
+        t.state_name.to_lowercase()
+    };
+    let front = Face { big: t.label(), small: wrap_lines(&t.title), foot: Some(state), ..Face::default() };
+    Shows { fill, ink, front, back: None, mark: Some(Mark::Linear), source: None, agent: None }
 }
 
 /// [`shows`], from the model and the inks themselves.
@@ -700,15 +791,11 @@ fn shows_in(model: &BoardModel, inks: Inks, cap: usize, key: &TileKey) -> Option
         }
         TileKey::Issue(k) => {
             let t = infos().filter_map(|i| i.ticket.as_ref()).find(|t| t.key == *k)?;
-            let (fill, ink) = inks.on(ink::floor_color(ink::ticket_color(t, inks.pal), inks.pal));
-            let state = if t.state_name.is_empty() {
-                t.status.map(|st| st.short().to_lowercase()).unwrap_or_default()
-            } else {
-                t.state_name.to_lowercase()
-            };
-            let front = Face { big: t.label(), small: wrap_lines(&t.title), foot: Some(state), ..Face::default() };
-            plain(fill, ink, front, Some(Mark::Linear))
+            ticket_shows(t, inks)
         }
+        // The queue's tickets are not in the model; `shows` answers for
+        // them before it ever gets here (#264).
+        TileKey::Todo(_) => return None,
         TileKey::Pr(u) => {
             let p = infos().flat_map(|i| i.prs.iter()).find(|p| p.url() == *u)?;
             let (fill, ink) = inks.on(ink::pr_fill(p, inks.pal));
@@ -754,15 +841,33 @@ struct Frame {
 }
 
 fn frame_of(b: &Board) -> Frame {
-    let groups = groups(&b.model, b.settings.agents());
-    let columns = columns(&b.model, &groups);
     let zoom = b.layout.zoom;
     // A window is not a screen: the groups that fit across it make a row,
     // and the rest go on in rows below (#177).
     let room = b.window.0 / zoom.max(0.1) - 2.0 * MARGIN;
+    let groups = groups(&b.model, b.settings.agents());
+    let columns = columns(&b.model, &groups);
+    frame_in(b.tab, room, columns, groups.len())
+}
+
+/// [`frame_of`] from the measurements themselves: the window's `room` in
+/// design px, how many small tiles wide a board group is, and how many
+/// groups the board has.
+fn frame_in(tab: Tab, room: f32, columns: usize, groups: usize) -> Frame {
     let per_row = groups_per_row(room, columns);
+    if tab == Tab::Todo {
+        // The queue stands **where the board stands** (#264): the same left
+        // edge and the same width, so the pivot title does not move when
+        // the tab does and a tile on one tab lines up with a tile on the
+        // other. It is measured against a **full** row rather than the row
+        // the board happens to have, because how wide the queue is drawn is
+        // not the board's business — an empty board would otherwise squeeze
+        // it into a column two tiles across.
+        let inset = centring(room, columns, per_row, per_row);
+        return Frame { columns: across(room - 2.0 * inset), per_row: 1, inset };
+    }
     // On a wide window the screen stands in the middle (#179).
-    let inset = centring(room, columns, groups.len(), per_row);
+    let inset = centring(room, columns, groups, per_row);
     Frame { columns, per_row, inset }
 }
 
@@ -776,19 +881,47 @@ struct Group {
 }
 
 fn group_of(b: &Board, unit: &str, columns: usize) -> Option<Group> {
-    let (_, title, kinds) = keyed_groups(&b.model, b.settings.agents()).into_iter().find(|(u, ..)| u == unit)?;
+    let (title, keys) = match b.tab {
+        Tab::Start => {
+            let (_, title, kinds) = keyed_groups(&b.model, b.settings.agents()).into_iter().find(|(u, ..)| u == unit)?;
+            (title, kinds.iter().filter_map(|k| TileKey::of(k, &b.model)).collect::<Vec<_>>())
+        }
+        Tab::Todo => {
+            let (_, title, keys) = todo_groups(&b.todo, &b.model).into_iter().find(|(u, ..)| u == unit)?;
+            (title, keys)
+        }
+    };
     Some(Group {
         // One short of the room: the last group of a row wraps instead.
         title: clip(&title, columns * TITLE_CHARS_PER_UNIT - 1),
-        tiles: kinds
-            .iter()
-            .filter_map(|k| TileKey::of(k, &b.model))
+        tiles: keys
+            .into_iter()
             .map(|k| {
                 let size = fits(size_of(&k, &b.model), columns);
                 (k, size)
             })
             .collect(),
     })
+}
+
+/// Puts a tab up (#264). The screen turns back in as it does after a tile's
+/// press (#176), so the other tab's tiles arrive rather than appear.
+pub fn show_tab(b: &mut Board, tab: Tab) {
+    if b.tab != tab {
+        b.tab = tab;
+        b.tiles_replay += 1;
+    }
+}
+
+/// What the screen says when the tab it is on has nothing on it.
+fn nothing_here(b: &Board) -> &'static str {
+    match b.tab {
+        Tab::Start => "no claude code sessions",
+        // Two different silences, and nowhere else to tell them apart
+        // (#244): an empty queue and a board that was never given a key.
+        Tab::Todo if b.todo_error == Some(crate::inbox::Error::NoKey) => "no linear api key",
+        Tab::Todo => "nothing waiting to be picked up",
+    }
 }
 
 /// The tiles view: a page header and the start screen under it, scrolling
@@ -823,12 +956,34 @@ fn screen(ui: Ui, z: f32, replay: Signal<usize>) -> AnyElement {
         let f = frame.get();
         f.per_row as f32 * group_w() + (f.per_row as f32 - 1.0) * GROUP_GAP * z
     };
-    let header = label("start")
-        .text_size(px(size::HUGE * z))
-        .font_weight(LIGHT)
-        .line_height(nsh_core::LineHeight::Points(px((size::HUGE + 8.) * z)))
-        .text_color(move || metro_palette().foreground);
-    let units = ui.memo(|b| keyed_groups(&b.model, b.settings.agents()).into_iter().map(|(unit, ..)| unit).collect::<Vec<_>>());
+    // The two tabs as Metro pivot titles (#264): the one that is up in
+    // ink, the other in the subtle grey, both the same size — a pivot says
+    // where you are by weight of colour, not by a box round it. A press
+    // turns the screen over to the other, as `1` and `2` do.
+    let header = {
+        let ui = ui.clone();
+        view().flex_row().items_end().gap(px(18. * z)).children(Tab::ALL.map(move |(tab, title)| {
+            let (pick, on) = (ui.clone(), ui.clone());
+            view()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_press(move || pick.update(|b| show_tab(b, tab)))
+                .child(
+                    label(title)
+                        .text_size(px(size::HUGE * z))
+                        .font_weight(LIGHT)
+                        .line_height(nsh_core::LineHeight::Points(px((size::HUGE + 8.) * z)))
+                        .text_color(move || {
+                            let metro = metro_palette();
+                            if on.read(|b| b.tab) == tab { metro.foreground } else { metro.subtle }
+                        }),
+                )
+        }))
+    };
+    let units = ui.memo(|b| match b.tab {
+        Tab::Start => keyed_groups(&b.model, b.settings.agents()).into_iter().map(|(unit, ..)| unit).collect::<Vec<_>>(),
+        Tab::Todo => todo_groups(&b.todo, &b.model).into_iter().map(|(unit, ..)| unit).collect::<Vec<_>>(),
+    });
     // The group whose tile was just pressed: it swings away on its own, the
     // tapped tile last, and every other group swings away with it, as the
     // start screen did when it was one grid (#176).
@@ -866,10 +1021,16 @@ fn screen(ui: Ui, z: f32, replay: Signal<usize>) -> AnyElement {
         .pr(px(MARGIN * z))
         .pl(move || px(frame.get().inset * z))
         .child(view().pt(px(12. * z)).pb(px(20. * z)).px(px(MARGIN * z)).child(view().ml(px(-3. * z)).child(header)))
-        .child(when(move || empty.get().is_empty(), move || {
-            view()
-                .pl(px(MARGIN * z))
-                .child(label("no claude code sessions").text_size(px(size::NORMAL * z)).text_color(move || metro_palette().subtle))
+        .child(when(move || empty.get().is_empty(), {
+            let ui = ui.clone();
+            move || {
+                let words = ui.clone();
+                view().pl(px(MARGIN * z)).child(
+                    label(move || SharedString::from(words.read(nothing_here)))
+                        .text_size(px(size::NORMAL * z))
+                        .text_color(move || metro_palette().subtle),
+                )
+            }
         }))
         // The groups wrap at `per_row` to a line, as the rows of grids did
         // (#177); a group that comes or goes moves the ones after it along,
@@ -1002,10 +1163,11 @@ fn tile_for(ui: Ui, key: TileKey, size: TileSize, data: Memo<Option<Shows>>, uni
     let menu = {
         let (ui, key) = (ui.clone(), key.clone());
         move |at: (f32, f32)| {
-            // A merged pull request is work that has landed: right-clicking
-            // its tile offers to put it away (#194).
-            if let Some((url, label)) = ui.peek(|b| landed(b, &key)) {
-                ui.update(|b| b.tile_menu = Some(TileMenu { at, url, label }));
+            // A merged pull request is work that has landed, and a queued
+            // ticket is work that has not begun: both have something a
+            // right-click can do (#194, #265).
+            if let Some((label, item)) = ui.peek(|b| menu_of(b, &key)) {
+                ui.update(|b| b.tile_menu = Some(TileMenu { at, label, item }));
             }
         }
     };
@@ -1246,7 +1408,8 @@ pub fn menu(ui: Ui) -> AnyElement {
         let x = m.at.0.min(window.0 - MENU_W - MENU_EDGE).max(MENU_EDGE);
         let y = m.at.1.min(window.1 - STATUS_H - MENU_EDGE - 60.0).max(MENU_EDGE);
         let (away, go) = (ui.clone(), ui.clone());
-        let url = m.url.clone();
+        let item = m.item.clone();
+        let word = item.label();
         view()
             .absolute()
             .inset_0()
@@ -1269,12 +1432,37 @@ pub fn menu(ui: Ui) -> AnyElement {
                             .py(px(5.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(ink(0.08)))
-                            .on_press(move || go.update(|b| put_pr_away(b, url.clone())))
-                            .child(label("치우기").text_size(px(11.)).text_color(ink(0.85))),
+                            .on_press(move || do_menu(&go, item.clone()))
+                            .child(label(word).text_size(px(11.)).text_color(ink(0.85))),
                     ),
             )
             .into_element()
     })
+}
+
+/// Does what a menu row says, and shuts the menu either way.
+fn do_menu(ui: &Ui, item: MenuItem) {
+    match item {
+        MenuItem::PutAway(url) => ui.update(|b| put_pr_away(b, url)),
+        // Writing a file and asking Warp to open it: off the engine thread,
+        // and what came of it goes in the status bar the way every other
+        // thing the board opens does (#57).
+        MenuItem::NewWork(key) => {
+            ui.update(|b| b.tile_menu = None);
+            let rules = ui.peek(|b| b.settings.newwork.clone());
+            let ui = ui.clone();
+            let said = key.clone();
+            spawn(async move {
+                let done = background(async move { crate::newwork::start(&key, &rules) }).await;
+                ui.notice(match done {
+                    Ok(Ok(command)) => format!("→ {said}: {command}"),
+                    Ok(Err(e)) => format!("{said}: {e}"),
+                    Err(e) => format!("{said}: {e}"),
+                });
+            })
+            .detach_quietly();
+        }
+    }
 }
 
 /// A title in up to three short lines under a tile's large line.
@@ -1334,6 +1522,137 @@ mod tests {
         model.apply(list, Instant::now());
         model.settle();
         model
+    }
+
+    fn ticket(key: &str, status: crate::ticket::Status, state: &str) -> crate::ticket::Ticket {
+        crate::ticket::Ticket {
+            key: key.into(),
+            workspace: None,
+            status: Some(status),
+            state_name: state.into(),
+            title: format!("{key} title"),
+            canonical_url: Some(format!("https://linear.app/cookieplace/issue/{key}/t")),
+        }
+    }
+
+    /// The queue stands nearest-to-begun first — what is queued up before
+    /// what is merely parked — and inside each group the order Linear gave
+    /// survives, newest first (#264). The teams' three names for two states
+    /// make two headings, not three.
+    #[test]
+    fn the_queue_puts_what_is_ready_before_what_is_only_parked() {
+        use crate::ticket::Status;
+        let todo = [
+            ticket("DEV-9", Status::Backlog, "Backlog"),
+            ticket("PJM-8", Status::Backlog, "\u{1f4c2} 할 일"),
+            ticket("DEV-7", Status::Todo, "Todo"),
+            ticket("DEV-6", Status::Backlog, "Backlog"),
+        ];
+        let groups = todo_groups(&todo, &BoardModel::new());
+        let titles: Vec<&str> = groups.iter().map(|(_, t, _)| t.as_str()).collect();
+        assert_eq!(titles, ["todo", "backlog"], "ready first, and one heading per state, not per team");
+        assert_eq!(groups[0].2, vec![TileKey::Todo("DEV-7".into())]);
+        assert_eq!(
+            groups[1].2,
+            vec![TileKey::Todo("DEV-9".into()), TileKey::Todo("PJM-8".into()), TileKey::Todo("DEV-6".into())],
+            "the order the service gave is kept inside the group"
+        );
+    }
+
+    /// A ticket a session is already on has begun, whatever column Linear
+    /// has it in — `DEV-6533` sat in `Backlog` with eight pull requests
+    /// open against it (#264). An empty group does not get a heading.
+    #[test]
+    fn a_ticket_the_board_is_already_on_does_not_stand_in_the_queue() {
+        use crate::ticket::Status;
+        let model = work();
+        let on_board = model.live().filter_map(|c| c.info.ticket.as_ref()).next().expect("the board has an issue").key.clone();
+        let todo = [ticket(&on_board, Status::Backlog, "Backlog"), ticket("DEV-404", Status::Backlog, "Backlog")];
+        let groups = todo_groups(&todo, &model);
+        assert_eq!(groups.len(), 1, "only the backlog heading");
+        assert_eq!(groups[0].2, vec![TileKey::Todo("DEV-404".into())], "the one nobody is on");
+
+        let only_running = todo_groups(&todo[..1], &model);
+        assert!(only_running.is_empty(), "a group with nothing left in it does not get a heading");
+    }
+
+    /// A ticket reads the same on both tabs: the key large, the title under
+    /// it, and **the team's own name** for the state at its foot — the one
+    /// thing the queue's heading does not already say (#264).
+    #[test]
+    fn a_queued_ticket_is_drawn_as_the_board_draws_its_own() {
+        use crate::ticket::Status;
+        let model = work();
+        let board_key = model.live().filter_map(|c| c.info.ticket.as_ref()).next().expect("an issue").key.clone();
+        let on_board = shows_in(&model, inks(), DEFAULT_AGENTS, &TileKey::Issue(board_key)).expect("on the board");
+        let queued = ticket_shows(&ticket("PJM-8", Status::Backlog, "\u{1f4c2} 할 일"), inks());
+        assert_eq!(queued.mark, Some(Mark::Linear), "the same mark the board's issue tile wears");
+        assert_eq!(queued.front.big, "PJM-8");
+        assert_eq!(queued.front.small, wrap_lines("PJM-8 title"));
+        assert_eq!(queued.front.foot.as_deref(), Some("\u{1f4c2} 할 일"), "the team's own word, lower case");
+        assert!(queued.back.is_none(), "nothing is running on it, so it has no live face");
+        assert_eq!(queued.fill, on_board.fill, "and the same paint as the board's own backlog issue");
+        assert_eq!(size_of(&TileKey::Todo("PJM-8".into()), &model), TileSize::Medium, "nothing here is waiting on you");
+        assert!(pressable(&TileKey::Todo("PJM-8".into())), "it opens in Linear");
+    }
+
+    /// Both tabs begin at the same left edge and run the same width, so
+    /// the pivot title does not move when the tab does (#264). The queue is
+    /// measured against a **full** row of the board, so a board with one
+    /// group — or none at all — does not squeeze it.
+    #[test]
+    fn the_queue_stands_where_the_board_stands() {
+        for room in [600.0_f32, 980.0, 2512.0] {
+            for columns in [NARROW, WIDE] {
+                let board = frame_in(Tab::Start, room, columns, 12);
+                let queue = frame_in(Tab::Todo, room, columns, 12);
+                assert_eq!(queue.inset, board.inset, "{room}/{columns}: the two tabs share a left edge");
+                let board_row = board.per_row as f32 * group_width(columns) + (board.per_row - 1) as f32 * GROUP_GAP;
+                assert!(group_width(queue.columns) <= board_row + 0.5, "{room}/{columns}: the queue overruns the board's row");
+                assert_eq!(queue.per_row, 1, "one group to a row");
+
+                let empty = frame_in(Tab::Todo, room, columns, 0);
+                assert_eq!(empty.columns, queue.columns, "{room}/{columns}: an empty board does not narrow the queue");
+                assert_eq!(empty.inset, queue.inset);
+            }
+        }
+    }
+
+    /// A right-click offers what the tile can actually do (#194, #265): a
+    /// landed pull request can be put away, a queued ticket can be started,
+    /// and a session or a live pull request has nothing to offer.
+    #[test]
+    fn a_right_click_offers_what_the_tile_can_do() {
+        use crate::ticket::Status;
+        let mut b = Board::new();
+        b.model = work();
+        b.todo = vec![ticket("DEV-404", Status::Backlog, "Backlog")];
+        let queued = TileKey::Todo("DEV-404".into());
+        assert_eq!(menu_of(&b, &queued), Some(("DEV-404".into(), MenuItem::NewWork("DEV-404".into()))));
+        assert_eq!(MenuItem::NewWork("DEV-404".into()).label(), "newwork");
+
+        let session = TileKey::Session(b.model.chips[0].info.session_id.clone());
+        assert_eq!(menu_of(&b, &session), None, "a session has nothing a right-click can do");
+        let open_pr = b.model.live().flat_map(|c| c.info.prs.iter()).next().map(|p| TileKey::Pr(p.url()));
+        if let Some(key) = open_pr {
+            assert_eq!(menu_of(&b, &key), None, "a pull request still going cannot be put away (#194)");
+        }
+        assert_eq!(menu_of(&b, &TileKey::Todo("NOT-HERE".into())), None, "a ticket that is no longer on the queue");
+
+        b.todo.clear();
+        assert_eq!(menu_of(&b, &queued), None, "and the menu goes with it");
+    }
+
+    /// The queue is one list to a row, in whole medium tiles (#264).
+    #[test]
+    fn the_queue_fills_the_window_in_whole_tiles() {
+        for room in [200.0_f32, 400.0, 932.0, 1600.0] {
+            let n = across(room);
+            assert!(n >= WIDE, "{room}: never narrower than a wide tile");
+            assert_eq!(n % 2, 0, "{room}: whole medium tiles, no half tile of dead space");
+            assert!(group_width(n) <= room.max(group_width(WIDE)), "{room}: {n} columns overruns the window");
+        }
+        assert!(across(1600.0) > across(400.0), "a wider window holds more of the queue to a row");
     }
 
     #[test]

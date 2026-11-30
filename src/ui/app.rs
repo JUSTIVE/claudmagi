@@ -15,8 +15,9 @@ use crate::zoom;
 use crate::theme;
 use crate::ui::metro::BODY;
 use crate::ui::panel::{self, Which};
-use crate::ui::state::{Board, Mode, STATUS_H, Ui};
+use crate::ui::state::{Board, Mode, STATUS_H, Tab, Ui};
 use crate::inbox;
+use crate::todo;
 use crate::usage;
 
 /// Session registry poll interval.
@@ -36,6 +37,7 @@ pub fn App() -> impl IntoElement {
     poll_sessions(ui.clone());
     poll_usage(ui.clone());
     poll_inbox(ui.clone());
+    poll_todo(ui.clone());
     run_clock(ui.clone());
 
     let keys = ui.clone();
@@ -185,6 +187,7 @@ fn on_key(ui: &Ui, ev: &KeyEvent) {
     let quit = ui.update(|b| {
         match command {
             Command::Panel(which) => panel::toggle(b, which),
+            Command::Tab(tab) => crate::ui::tiles::show_tab(b, tab),
             Command::Zoom(factor) => b.zoom_by(factor),
             // Esc puts away whatever is up, the topmost first, and quits
             // when nothing is.
@@ -193,6 +196,9 @@ fn on_key(ui: &Ui, ev: &KeyEvent) {
             Command::Back if b.list_panel.open => b.list_panel.open = false,
             Command::Back if b.settings_panel.open => b.settings_panel.open = false,
             Command::Back if b.dev.open => b.dev.open = false,
+            // The second tab is one more thing that is up (#264): Esc comes
+            // back to the board before it ever quits.
+            Command::Back if b.tab != Tab::Start => b.tab = Tab::Start,
             Command::Back => return true,
         }
         false
@@ -206,6 +212,8 @@ fn on_key(ui: &Ui, ev: &KeyEvent) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
     Panel(Which),
+    /// A tab of the main view, by its number key (#264).
+    Tab(Tab),
     /// Multiply the zoom by this, or reset it at 0.
     Zoom(f32),
     /// Esc.
@@ -220,6 +228,11 @@ fn command(key: &str, cmd: bool) -> Option<Command> {
         // ⌘T, or T alone as it always was (#202).
         "t" | "T" => Command::Panel(Which::Dev),
         "," if cmd => Command::Panel(Which::Settings),
+        // The tabs by their place: `1` is the board, `2` the queue (#264).
+        // A bare number, because nothing on the board takes typing — the
+        // one field there is belongs to the ⌘K search, which has the keys
+        // to itself while it is open.
+        _ if Tab::numbered(key).is_some() => Command::Tab(Tab::numbered(key)?),
         "=" | "+" => Command::Zoom(zoom::USER_ZOOM_STEP),
         "-" | "_" => Command::Zoom(1.0 / zoom::USER_ZOOM_STEP),
         "0" if cmd => Command::Zoom(0.0),
@@ -295,6 +308,31 @@ fn poll_inbox(ui: Ui) {
                 crate::ui::palette::refresh(b);
             });
             timer(inbox::POLL).await;
+        }
+    });
+}
+
+/// What Linear says is yours and has not begun (#264), once a minute off
+/// the engine thread. The same key and the same two programs as the inbox,
+/// and the same rule when it breaks: one shaky minute does not empty the
+/// queue, but no key at all leaves nothing to keep (#59, #241).
+fn poll_todo(ui: Ui) {
+    spawn(async move {
+        loop {
+            let Ok(result) = background(async move { todo::fetch() }).await else { break };
+            ui.update(|b| match result {
+                Ok(list) => {
+                    b.todo = list;
+                    b.todo_error = None;
+                }
+                Err(e) => {
+                    if e == inbox::Error::NoKey {
+                        b.todo.clear();
+                    }
+                    b.todo_error = Some(e);
+                }
+            });
+            timer(todo::POLL).await;
         }
     });
 }
@@ -491,6 +529,11 @@ mod tests {
         assert_eq!(command(",", true), Some(Command::Panel(Which::Settings)), "⌘,");
         assert_eq!(command("0", true), Some(Command::Zoom(0.0)), "⌘0 resets the zoom");
         assert_eq!(command("Escape", false), Some(Command::Back));
+        assert_eq!(command("1", false), Some(Command::Tab(Tab::Start)), "1 is the board (#264)");
+        assert_eq!(command("2", false), Some(Command::Tab(Tab::Todo)), "2 is the queue");
+        assert_eq!(command("1", true), Some(Command::Tab(Tab::Start)), "⌘1 too, as a Mac names its tabs");
+        assert_eq!(command("3", false), None, "there is no third tab");
+        assert_eq!(command("0", true), Some(Command::Zoom(0.0)), "and 0 is still the zoom, not a tab");
         assert_eq!(command("l", false), None, "L alone is not ⌘L");
         assert_eq!(command("0", false), None, "nor 0 ⌘0");
         assert_eq!(command("x", false), None);

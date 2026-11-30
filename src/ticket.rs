@@ -65,6 +65,13 @@ impl Status {
         })
     }
 
+    /// Whether the work has not begun. `triage` and `backlog` are both
+    /// [`Status::Backlog`] here and `unstarted` is [`Status::Todo`], so this
+    /// is Linear's whole "before someone picks it up" in one word (#264).
+    pub fn not_started(self) -> bool {
+        matches!(self, Status::Backlog | Status::Todo)
+    }
+
     pub fn short(self) -> &'static str {
         match self {
             Status::Backlog => "BACKLOG",

@@ -1,5 +1,6 @@
 //! User settings (theme, zoom), persisted as JSON under the app support dir.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,39 @@ impl<'de> Deserialize<'de> for BoardView {
     }
 }
 
+/// Starting `/newwork` on a ticket from the queue (#265, #266, #267).
+///
+/// All of it is the **file's**, not the code's: which repository a team's
+/// tickets are worked in is this machine's business, and a path compiled in
+/// is simply wrong on anybody else's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewWork {
+    /// What is run in the new tab. `{ticket}` becomes the issue key.
+    pub command: String,
+    /// Where it is run, by the ticket's team — the part of the key before
+    /// the dash (#266). `~` is the home directory.
+    pub dirs: BTreeMap<String, String>,
+    /// Where a team with no entry of its own is worked.
+    pub dir: String,
+}
+
+/// The placeholder the issue key takes the place of.
+pub const TICKET: &str = "{ticket}";
+
+impl Default for NewWork {
+    fn default() -> Self {
+        Self {
+            command: format!("claude \"/newwork {TICKET}\""),
+            dirs: [("PJM", "~/git/cookieplace/crepe/yoshi"), ("DEV", "~/git/cookieplace/crepe/frontend")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            dir: "~".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -75,6 +109,8 @@ pub struct Settings {
     /// one stands for the rest as `+N` (#253, #254). Read through
     /// [`Settings::agents`], which keeps a hand-edited file in range.
     pub agents: usize,
+    /// What `newwork` on a queued ticket runs, and where (#265, #266, #267).
+    pub newwork: NewWork,
 }
 
 pub const DEFAULT_ACCENT: &str = "orange";
@@ -95,6 +131,7 @@ impl Default for Settings {
             accent: DEFAULT_ACCENT.into(),
             dismissed: Vec::new(),
             agents: DEFAULT_AGENTS,
+            newwork: NewWork::default(),
         }
     }
 }
@@ -141,6 +178,7 @@ mod tests {
             accent: "lime".into(),
             dismissed: vec!["https://github.com/o/r/pull/7".into()],
             agents: 12,
+            newwork: NewWork::default(),
         };
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
@@ -164,5 +202,15 @@ mod tests {
             assert_eq!((old.view, old.theme, old.accent.as_str()), (BoardView::Tiles, BoardTheme::Dark, "lime"), "{gone}");
         }
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(), Settings::default());
+
+        // The newwork rules are the file's, and a file that names only one
+        // of them keeps the defaults for the rest (#267).
+        let n = &partial.newwork;
+        assert!(n.command.contains(TICKET), "the key has somewhere to go: {}", n.command);
+        assert_eq!(n.dirs.get("PJM").map(String::as_str), Some("~/git/cookieplace/crepe/yoshi"), "#266");
+        assert_eq!(n.dirs.get("DEV").map(String::as_str), Some("~/git/cookieplace/crepe/frontend"), "#266");
+        let mine: Settings = serde_json::from_str(r#"{"newwork":{"command":"mine {ticket}"}}"#).unwrap();
+        assert_eq!(mine.newwork.command, "mine {ticket}", "a hand-written command wins");
+        assert_eq!(mine.newwork.dirs, NewWork::default().dirs, "and the rest of the block stands");
     }
 }

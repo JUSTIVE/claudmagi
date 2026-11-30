@@ -61,6 +61,18 @@ pub fn set_accent(b: &mut Board, accent: Accent) {
     }
 }
 
+/// Opens `settings.json` in whatever opens text, so the rules that have no
+/// control of their own can be edited (#267).
+fn open_settings_file() {
+    let Some(path) = crate::settings::settings_path() else { return };
+    // The file is only written when something changes; a board that has
+    // never been touched has none to open.
+    if !path.exists() {
+        crate::settings::Settings::load().save();
+    }
+    let _ = std::process::Command::new("/usr/bin/open").arg("-t").arg(path).status();
+}
+
 pub fn panel(ui: &Ui) -> AnyElement {
     flyout(ui, Which::Settings, nsh_metro::FlyoutWidth::Narrow, |_| "settings".into(), body)
 }
@@ -137,6 +149,25 @@ fn body(ui: &Ui) -> AnyElement {
         })
     };
 
+    // What `newwork` on a queued ticket runs, and where (#265, #266, #267).
+    // Shown rather than edited here: the value is a shell line and a list
+    // of paths, which wants a text editor, not a panel — so the panel says
+    // what it is and opens the file it is in.
+    let newwork = {
+        let ui = ui.clone();
+        dynamic(move || {
+            let rules = ui.read(|b| b.settings.newwork.clone());
+            let mut lines = view().gap(px(2.)).child(hint(rules.command.clone()));
+            for (team, dir) in &rules.dirs {
+                lines = lines.child(hint(format!("{team} → {dir}")));
+            }
+            section("newwork")
+                .child(lines.child(hint(format!("· → {}", rules.dir))))
+                .child(button("edit", || false, open_settings_file))
+                .into_element()
+        })
+    };
+
     view()
         .child(section("background").child(themes))
         .child(
@@ -147,6 +178,7 @@ fn body(ui: &Ui) -> AnyElement {
         .child(section("ui size").child(zoom_slider).child(presets))
         .child(section("subagent tiles").child(agents_slider).child(agent_presets))
         .child(put_away)
+        .child(newwork)
         .child(hint("⌘+ ⌘− ⌘0 · ⌘+wheel zoom · ⌘, toggles this panel · settings persist"))
         .into_element()
 }

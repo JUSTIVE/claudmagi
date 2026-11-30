@@ -48,6 +48,31 @@ pub fn landing(board: u64, poll: u64) -> Landing {
     if board == poll { Landing::Lands } else { Landing::Dropped }
 }
 
+/// Which tab of the main view is up (#264). Two Metro pivot titles over one
+/// screen: the board of what is running, and the queue of what Linear says
+/// is yours and has not begun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tab {
+    /// The board: live sessions and what they produced.
+    #[default]
+    Start,
+    /// What has not been picked up yet.
+    Todo,
+}
+
+impl Tab {
+    /// Each tab's title, in the order they stand — and so the order the
+    /// number keys pick them in: `1` is the first, `2` the second (#264).
+    pub const ALL: [(Tab, &'static str); 2] = [(Tab::Start, "start"), (Tab::Todo, "todo")];
+
+    /// The tab a bare number key picks, or `None` for a key that is not one
+    /// of them.
+    pub fn numbered(key: &str) -> Option<Tab> {
+        let n: usize = key.parse().ok()?;
+        Tab::ALL.get(n.checked_sub(1)?).map(|(t, _)| *t)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Real Claude Code sessions from `~/.claude/sessions`.
@@ -61,17 +86,44 @@ pub struct PanelState {
     pub open: bool,
 }
 
-/// A tile's own little menu (#194): where the pointer opened it, and the
-/// pull request it is about.
+/// What a tile's little menu offers. One item each so far, but the menu
+/// is no longer the put-away button with a frame round it: the queue's
+/// tiles have something else to offer (#194, #265).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuItem {
+    /// Take a landed pull request off the board (#194).
+    PutAway(String),
+    /// Start `/newwork` on this ticket (#265).
+    NewWork(String),
+}
+
+impl MenuItem {
+    /// What the row says.
+    pub fn label(&self) -> &'static str {
+        match self {
+            MenuItem::PutAway(_) => "치우기",
+            MenuItem::NewWork(_) => "newwork",
+        }
+    }
+}
+
+/// A tile's own little menu (#194, #265): where the pointer opened it, what
+/// the tile is called, and what can be done with it.
 #[derive(Clone)]
 pub struct TileMenu {
     pub at: (f32, f32),
-    pub url: String,
     pub label: String,
+    pub item: MenuItem,
 }
 
 pub struct Board {
     pub model: BoardModel,
+    /// Which tab of the main view is up (#264).
+    pub tab: Tab,
+    /// What Linear says is yours and has not begun (#264). Not the board's:
+    /// the board is for work in flight, and nothing here has started.
+    pub todo: Vec<crate::ticket::Ticket>,
+    pub todo_error: Option<crate::inbox::Error>,
     pub live: Arc<ClaudeSource>,
     pub sandbox: Arc<FakeSource>,
     pub mode: Mode,
@@ -114,6 +166,9 @@ impl Board {
         let settings = Settings::load();
         Self {
             model: BoardModel::new(),
+            tab: Tab::default(),
+            todo: Vec::new(),
+            todo_error: None,
             live: Arc::new(ClaudeSource::default()),
             sandbox: Arc::new(FakeSource::new()),
             mode: Mode::Live,
@@ -366,7 +421,7 @@ impl Ui {
 const PRIVACY_ALL_FILES: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 
 /// A task left to run to its end.
-trait DetachQuietly {
+pub trait DetachQuietly {
     fn detach_quietly(self);
 }
 
