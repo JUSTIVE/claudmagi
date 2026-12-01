@@ -95,6 +95,8 @@ pub enum MenuItem {
     PutAway(String),
     /// Start `/newwork` on this ticket (#265).
     NewWork(String),
+    /// Put this ticket's key on the clipboard (#268).
+    Copy(String),
 }
 
 impl MenuItem {
@@ -103,17 +105,18 @@ impl MenuItem {
         match self {
             MenuItem::PutAway(_) => "치우기",
             MenuItem::NewWork(_) => "newwork",
+            MenuItem::Copy(_) => "번호 복사",
         }
     }
 }
 
-/// A tile's own little menu (#194, #265): where the pointer opened it, what
-/// the tile is called, and what can be done with it.
+/// A tile's own little menu (#194, #265, #268): where the pointer opened
+/// it, what the tile is called, and everything that can be done with it.
 #[derive(Clone)]
 pub struct TileMenu {
     pub at: (f32, f32),
     pub label: String,
-    pub item: MenuItem,
+    pub items: Vec<MenuItem>,
 }
 
 pub struct Board {

@@ -650,18 +650,21 @@ enum Press {
     Link { label: String, first: Option<String>, then: Option<String>, what: &'static str },
 }
 
-/// What a right-click on a tile offers, if anything (#194, #265): a landed
-/// pull request can be put away, and a ticket nobody has started can be
-/// started.
-fn menu_of(b: &Board, key: &TileKey) -> Option<(String, MenuItem)> {
+/// What a right-click on a tile offers, if anything (#194, #265, #268): a
+/// landed pull request can be put away; a ticket nobody has started can be
+/// started, and its number taken.
+///
+/// The heavier thing first — it is why the menu is there — and the one that
+/// only moves a few letters after it.
+fn menu_of(b: &Board, key: &TileKey) -> Option<(String, Vec<MenuItem>)> {
     match key {
         TileKey::Pr(url) => {
             let p = b.model.live().flat_map(|c| c.info.prs.iter()).find(|p| p.url() == *url).filter(|p| can_put_away(p))?;
-            Some((p.label(), MenuItem::PutAway(p.url())))
+            Some((p.label(), vec![MenuItem::PutAway(p.url())]))
         }
         TileKey::Todo(k) => {
             let t = b.todo.iter().find(|t| t.key == *k)?;
-            Some((t.label(), MenuItem::NewWork(t.key.clone())))
+            Some((t.label(), vec![MenuItem::NewWork(t.key.clone()), MenuItem::Copy(t.key.clone())]))
         }
         _ => None,
     }
@@ -1166,8 +1169,8 @@ fn tile_for(ui: Ui, key: TileKey, size: TileSize, data: Memo<Option<Shows>>, uni
             // A merged pull request is work that has landed, and a queued
             // ticket is work that has not begun: both have something a
             // right-click can do (#194, #265).
-            if let Some((label, item)) = ui.peek(|b| menu_of(b, &key)) {
-                ui.update(|b| b.tile_menu = Some(TileMenu { at, label, item }));
+            if let Some((label, items)) = ui.peek(|b| menu_of(b, &key)) {
+                ui.update(|b| b.tile_menu = Some(TileMenu { at, label, items }));
             }
         }
     };
@@ -1392,6 +1395,27 @@ pub fn restore_dismissed(b: &mut Board) {
 /// The tile menu's width, and how close to the window's edges it may come.
 const MENU_W: f32 = 140.0;
 const MENU_EDGE: f32 = 8.0;
+/// The menu's own parts, in px: the accent rule over it, the padding and
+/// type of its title, and of each row.
+const RULE_H: f32 = 2.0;
+const HEAD_PAD: f32 = 4.0;
+const HEAD_TEXT: f32 = 10.0;
+const ROW_PAD: f32 = 5.0;
+const ROW_TEXT: f32 = 11.0;
+
+/// The title's box and one row's, **measured off the drawn menu** rather
+/// than added up from the type sizes above: a label's line box is half as
+/// tall again as its text, so the sum comes out a third short.
+const HEAD_BOX: f32 = 24.0;
+const ROW_BOX: f32 = 30.0;
+
+/// How tall the menu stands with `rows` in it, so that it is held inside
+/// the window whatever it offers (#268). It used to be the one row's height
+/// written down as a number, which a second row would have pushed through
+/// the bottom of the board.
+fn menu_height(rows: usize) -> f32 {
+    HEAD_BOX + rows as f32 * ROW_BOX
+}
 
 /// The little menu a merged tile drops (#194): one thing to do, at the
 /// pointer that asked for it, on the same sheet the search wears. A press
@@ -1406,10 +1430,19 @@ pub fn menu(ui: Ui) -> AnyElement {
         let ink = move |a: f32| theme::hsla(theme::with_alpha(pal.ink, a));
         let rule = move || if orange { ink(1.0) } else { metro_palette().accent };
         let x = m.at.0.min(window.0 - MENU_W - MENU_EDGE).max(MENU_EDGE);
-        let y = m.at.1.min(window.1 - STATUS_H - MENU_EDGE - 60.0).max(MENU_EDGE);
-        let (away, go) = (ui.clone(), ui.clone());
-        let item = m.item.clone();
-        let word = item.label();
+        let y = m.at.1.min(window.1 - STATUS_H - MENU_EDGE - menu_height(m.items.len())).max(MENU_EDGE);
+        let away = ui.clone();
+        let rows = m.items.clone().into_iter().map(|item| {
+            let go = ui.clone();
+            let word = item.label();
+            view()
+                .px(px(8.))
+                .py(px(ROW_PAD))
+                .cursor_pointer()
+                .hover(move |s| s.bg(ink(0.08)))
+                .on_press(move || do_menu(&go, item.clone()))
+                .child(label(word).text_size(px(ROW_TEXT)).text_color(ink(0.85)))
+        });
         view()
             .absolute()
             .inset_0()
@@ -1424,17 +1457,9 @@ pub fn menu(ui: Ui) -> AnyElement {
                     .border_color(ink(0.35))
                     .bg(theme::hsla(crate::ui::palette::card_bg(pal)))
                     .on_press(|| {})
-                    .child(view().h(px(2.)).bg(rule))
-                    .child(view().px(px(8.)).py(px(4.)).child(label(m.label).text_size(px(10.)).text_color(ink(0.45))))
-                    .child(
-                        view()
-                            .px(px(8.))
-                            .py(px(5.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(ink(0.08)))
-                            .on_press(move || do_menu(&go, item.clone()))
-                            .child(label(word).text_size(px(11.)).text_color(ink(0.85))),
-                    ),
+                    .child(view().h(px(RULE_H)).bg(rule))
+                    .child(view().px(px(8.)).py(px(HEAD_PAD)).child(label(m.label).text_size(px(HEAD_TEXT)).text_color(ink(0.45))))
+                    .children(rows),
             )
             .into_element()
     })
@@ -1444,6 +1469,14 @@ pub fn menu(ui: Ui) -> AnyElement {
 fn do_menu(ui: &Ui, item: MenuItem) {
     match item {
         MenuItem::PutAway(url) => ui.update(|b| put_pr_away(b, url)),
+        // The key itself, not its address: what opens the ticket is a
+        // press on the tile (#264), and what gets typed into a branch
+        // name or a message is the number.
+        MenuItem::Copy(key) => {
+            ui.update(|b| b.tile_menu = None);
+            set_clipboard(key.clone());
+            ui.notice(format!("→ {key} copied"));
+        }
         // Writing a file and asking Warp to open it: off the engine thread,
         // and what came of it goes in the status bar the way every other
         // thing the board opens does (#57).
@@ -1618,9 +1651,10 @@ mod tests {
         }
     }
 
-    /// A right-click offers what the tile can actually do (#194, #265): a
-    /// landed pull request can be put away, a queued ticket can be started,
-    /// and a session or a live pull request has nothing to offer.
+    /// A right-click offers what the tile can actually do (#194, #265,
+    /// #268): a landed pull request can be put away; a queued ticket can be
+    /// started and its number taken; a session or a live pull request has
+    /// nothing to offer.
     #[test]
     fn a_right_click_offers_what_the_tile_can_do() {
         use crate::ticket::Status;
@@ -1628,8 +1662,19 @@ mod tests {
         b.model = work();
         b.todo = vec![ticket("DEV-404", Status::Backlog, "Backlog")];
         let queued = TileKey::Todo("DEV-404".into());
-        assert_eq!(menu_of(&b, &queued), Some(("DEV-404".into(), MenuItem::NewWork("DEV-404".into()))));
+        assert_eq!(
+            menu_of(&b, &queued),
+            Some(("DEV-404".into(), vec![MenuItem::NewWork("DEV-404".into()), MenuItem::Copy("DEV-404".into())])),
+            "the heavier thing first, then the one that only moves a few letters"
+        );
         assert_eq!(MenuItem::NewWork("DEV-404".into()).label(), "newwork");
+        assert_eq!(MenuItem::Copy("DEV-404".into()).label(), "번호 복사");
+        // The menu is held inside the window however much it offers (#268).
+        // Measured on screen: the title's box and one row's come to 78 px
+        // for two rows, where adding up the type sizes gives 62.
+        assert!(menu_height(2) > menu_height(1), "a second row makes it taller");
+        assert!((menu_height(2) - 78.0).abs() <= 8.0, "two rows stand about as tall as they draw: {}", menu_height(2));
+        assert!(menu_height(1) <= 60.0, "the one-row height the number used to stand for");
 
         let session = TileKey::Session(b.model.chips[0].info.session_id.clone());
         assert_eq!(menu_of(&b, &session), None, "a session has nothing a right-click can do");
