@@ -24,6 +24,7 @@ use anyhow::Result;
 
 use crate::model::SessionInfo;
 
+pub mod antigravity;
 pub mod cloud;
 pub mod desktop;
 pub mod herdr;
@@ -133,8 +134,14 @@ pub(super) fn run_with_timeout(mut cmd: std::process::Command, timeout: Duration
 /// The hosts a board can name, with the word the test panel labels each by
 /// (#124). A plain terminal is not here: it has a seat but nothing to show
 /// for it, which is the honest answer rather than a fifth mark.
-pub const NAMED: [(&str, &str); 5] =
-    [("warp", "WARP"), ("orca", "ORCA"), ("herdr", "HERDR"), ("desktop", "APP"), ("cloud", "CLOUD")];
+pub const NAMED: [(&str, &str); 6] = [
+    ("warp", "WARP"),
+    ("orca", "ORCA"),
+    ("herdr", "HERDR"),
+    ("desktop", "APP"),
+    ("cloud", "CLOUD"),
+    ("antigravity", "AGY"),
+];
 
 /// Every host, in the order they get asked. The desktop one claims whatever
 /// is left, so it goes last.
@@ -146,6 +153,9 @@ pub fn all() -> Vec<Box<dyn Host>> {
         // Claims nothing from an environment; it is here so a cloud seat has
         // somewhere to be focused from (#120).
         Box::new(cloud::Cloud),
+        // Claims nothing from an environment; Antigravity sessions come from
+        // `crate::antigravity` and focus activates `Antigravity.app`.
+        Box::new(antigravity::Antigravity),
         Box::new(desktop::Desktop),
     ]
 }

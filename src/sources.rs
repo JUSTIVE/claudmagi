@@ -68,6 +68,9 @@ pub struct ClaudeSource {
     /// Sessions running in Anthropic's own containers, which leave nothing on
     /// this machine to read (#120).
     cloud: crate::cloud::Tracker,
+    /// Local Google Antigravity conversations, read from
+    /// `~/.gemini/antigravity/conversation_summaries.db`.
+    antigravity: crate::antigravity::Tracker,
 }
 
 impl Default for ClaudeSource {
@@ -81,6 +84,7 @@ impl Default for ClaudeSource {
             artifacts: crate::artifact::Tracker::default(),
             hosts: crate::host::all(),
             cloud: crate::cloud::Tracker::default(),
+            antigravity: crate::antigravity::Tracker::default(),
         }
     }
 }
@@ -136,6 +140,9 @@ impl SessionSource for ClaudeSource {
         for s in &mut list {
             s.subagents = self.subagents_for(s);
         }
+        // Antigravity conversations carry their own subagents and titles,
+        // and join before `attach_links` so Linear keys in their titles resolve.
+        list.extend(self.antigravity.sessions());
         self.attach_links(&mut list);
         fold_parked_jobs(&mut list);
         // Cloud sessions come last and whole: they carry their own state and

@@ -20,6 +20,7 @@ const ORCA: &[u8] = include_bytes!("../assets/logos/orca.svg");
 const HERDR: &[u8] = include_bytes!("../assets/logos/herdr.svg");
 const ANTHROPIC: &[u8] = include_bytes!("../assets/logos/anthropic.svg");
 const CLOUD: &[u8] = include_bytes!("../assets/logos/cloud.svg");
+const ANTIGRAVITY: &[u8] = include_bytes!("../assets/logos/antigravity.svg");
 const ARTIFACT: &[u8] = include_bytes!("../assets/logos/artifact.svg");
 
 /// Which mark a node wears (#80).
@@ -43,6 +44,8 @@ pub enum Mark {
     ClaudeApp,
     /// Not on this machine at all (#120).
     Cloud,
+    /// Google Antigravity desktop conversations.
+    Antigravity,
     /// A page the session published on claude.ai (#137). A window, because
     /// that is what an artifact is: something made here that opens over
     /// there.
@@ -52,7 +55,7 @@ pub enum Mark {
 impl Mark {
     /// Every mark, for the tests that check the files themselves.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Mark; 9] = [
+    pub const ALL: [Mark; 10] = [
         Mark::Claude,
         Mark::GitHub,
         Mark::Linear,
@@ -61,6 +64,7 @@ impl Mark {
         Mark::Herdr,
         Mark::ClaudeApp,
         Mark::Cloud,
+        Mark::Antigravity,
         Mark::Artifact,
     ];
 
@@ -73,6 +77,7 @@ impl Mark {
             "herdr" => Some(Mark::Herdr),
             "desktop" => Some(Mark::ClaudeApp),
             "cloud" => Some(Mark::Cloud),
+            "antigravity" => Some(Mark::Antigravity),
             _ => None,
         }
     }
@@ -87,6 +92,7 @@ impl Mark {
             Mark::Herdr => HERDR,
             Mark::ClaudeApp => ANTHROPIC,
             Mark::Cloud => CLOUD,
+            Mark::Antigravity => ANTIGRAVITY,
             Mark::Artifact => ARTIFACT,
         }
     }
