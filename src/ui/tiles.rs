@@ -1474,7 +1474,7 @@ fn do_menu(ui: &Ui, item: MenuItem) {
         // name or a message is the number.
         MenuItem::Copy(key) => {
             ui.update(|b| b.tile_menu = None);
-            set_clipboard(key.clone());
+            drop(set_clipboard(key.clone()));
             ui.notice(format!("→ {key} copied"));
         }
         // Writing a file and asking Warp to open it: off the engine thread,
