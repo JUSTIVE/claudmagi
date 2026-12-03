@@ -152,6 +152,10 @@ pub struct Board {
     /// The panel that lists it (#244).
     pub inbox_panel: PanelState,
     pub inbox_error: Option<crate::inbox::Error>,
+    /// Where the Linear key comes from, as last looked (the settings panel).
+    pub linear_key: crate::inbox::KeySource,
+    /// What became of the last save or removal in the settings panel.
+    pub linear_key_note: Option<String>,
     /// What the live source wants said in the status bar (#67).
     pub source_note: Option<&'static str>,
     /// The window in points.
@@ -189,6 +193,8 @@ impl Board {
             inbox: Default::default(),
             inbox_panel: PanelState::default(),
             inbox_error: None,
+            linear_key: crate::inbox::KeySource::None,
+            linear_key_note: None,
             source_note: None,
             window: (zoom::DESIGN_W, zoom::DESIGN_H),
             palette: PaletteState::default(),

@@ -97,7 +97,7 @@ fn word_for(err: Option<&crate::inbox::Error>) -> String {
     use crate::inbox::Error;
     match err {
         None => "inbox clear".into(),
-        Some(Error::NoKey) => format!("no linear api key in the keychain ({})", crate::inbox::KEYCHAIN_SERVICE),
+        Some(Error::NoKey) => "no linear api key · add one in settings (⌘,)".into(),
         Some(e) => e.to_string().to_lowercase(),
     }
 }
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn an_empty_panel_says_which_kind_of_empty_it_is() {
         assert_eq!(word_for(None), "inbox clear");
-        assert!(word_for(Some(&Error::NoKey)).contains("claudmagi-linear"));
+        assert!(word_for(Some(&Error::NoKey)).contains("settings"));
         assert!(word_for(Some(&Error::Request("HTTP 400".into()))).contains("http 400"));
     }
 }

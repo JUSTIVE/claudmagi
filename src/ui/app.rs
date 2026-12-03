@@ -39,6 +39,7 @@ pub fn App() -> impl IntoElement {
     poll_usage(ui.clone());
     poll_inbox(ui.clone());
     poll_todo(ui.clone());
+    probe_linear_key(ui.clone());
     run_clock(ui.clone());
 
     let (win_w, win_h) = initial_window_size();
@@ -307,25 +308,58 @@ fn poll_inbox(ui: Ui) {
     spawn(async move {
         loop {
             let Ok(result) = background(async move { inbox::fetch() }).await else { break };
-            ui.update(|b| {
-                match result {
-                    Ok(notes) => {
-                        b.inbox = notes;
-                        b.inbox_error = None;
-                    }
-                    // One shaky minute does not empty the inbox (#59). No
-                    // key at all is different: there is nothing to keep.
-                    Err(e) => {
-                        if e == inbox::Error::NoKey {
-                            b.inbox = Default::default();
-                        }
-                        b.inbox_error = Some(e);
-                    }
-                }
-                crate::ui::palette::refresh(b);
-            });
+            ui.update(|b| apply_inbox(b, result));
             timer(inbox::POLL).await;
         }
+    });
+}
+
+fn apply_inbox(b: &mut Board, result: Result<inbox::Reading, inbox::Error>) {
+    match result {
+        Ok(notes) => {
+            b.inbox = notes;
+            b.inbox_error = None;
+        }
+        // One shaky minute does not empty the inbox (#59). No
+        // key at all is different: there is nothing to keep.
+        Err(e) => {
+            if e == inbox::Error::NoKey {
+                b.inbox = Default::default();
+            }
+            b.inbox_error = Some(e);
+        }
+    }
+    crate::ui::palette::refresh(b);
+}
+
+fn apply_todo(b: &mut Board, result: Result<Vec<crate::ticket::Ticket>, inbox::Error>) {
+    match result {
+        Ok(list) => {
+            b.todo = list;
+            b.todo_error = None;
+        }
+        Err(e) => {
+            if e == inbox::Error::NoKey {
+                b.todo.clear();
+            }
+            b.todo_error = Some(e);
+        }
+    }
+}
+
+/// Asks Linear once, now, for both the inbox and the queue: what a key put
+/// in (or taken out) from the settings panel wants, rather than waiting out
+/// the minute until the next poll.
+pub fn refresh_linear(ui: &Ui) {
+    let ui = ui.clone();
+    spawn(async move {
+        if let Ok(source) = background(async move { inbox::key_source() }).await {
+            ui.update(|b| b.linear_key = source);
+        }
+        let Ok(notes) = background(async move { inbox::fetch() }).await else { return };
+        ui.update(|b| apply_inbox(b, notes));
+        let Ok(list) = background(async move { todo::fetch() }).await else { return };
+        ui.update(|b| apply_todo(b, list));
     });
 }
 
@@ -337,20 +371,43 @@ fn poll_todo(ui: Ui) {
     spawn(async move {
         loop {
             let Ok(result) = background(async move { todo::fetch() }).await else { break };
-            ui.update(|b| match result {
-                Ok(list) => {
-                    b.todo = list;
-                    b.todo_error = None;
-                }
-                Err(e) => {
-                    if e == inbox::Error::NoKey {
-                        b.todo.clear();
-                    }
-                    b.todo_error = Some(e);
-                }
-            });
+            ui.update(|b| apply_todo(b, result));
             timer(todo::POLL).await;
         }
+    });
+}
+
+/// Where the Linear key comes from, looked up once off the engine thread so
+/// the settings panel can say so.
+fn probe_linear_key(ui: Ui) {
+    spawn(async move {
+        if let Ok(source) = background(async move { inbox::key_source() }).await {
+            ui.update(|b| b.linear_key = source);
+        }
+    });
+}
+
+/// Saves (`Some`) or removes (`None`) the Linear key in the keychain off the
+/// engine thread, then asks Linear again at once.
+pub fn set_linear_key(ui: &Ui, key: Option<String>) {
+    let ui = ui.clone();
+    spawn(async move {
+        let saving = key.is_some();
+        let done = background(async move {
+            match key {
+                Some(k) => inbox::save_key(&k),
+                None => inbox::delete_key(),
+            }
+        })
+        .await;
+        let note = match done {
+            Ok(Ok(())) if saving => "saved to keychain".to_string(),
+            Ok(Ok(())) => "removed from keychain".to_string(),
+            Ok(Err(e)) => e,
+            Err(e) => e.to_string(),
+        };
+        ui.update(|b| b.linear_key_note = Some(note));
+        refresh_linear(&ui);
     });
 }
 

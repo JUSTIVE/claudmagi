@@ -2,7 +2,7 @@
 //! accent, UI size and how many subagent tiles a session shows.
 
 use nsh_core::prelude::*;
-use nsh_metro::{Accent, label, palette, radio_button, slider};
+use nsh_metro::{Accent, label, palette, radio_button, slider, text_box};
 
 use crate::settings::{AGENTS_MAX, AGENTS_MIN, BoardTheme};
 use crate::ui::metro;
@@ -168,6 +168,58 @@ fn body(ui: &Ui) -> AnyElement {
         })
     };
 
+    // The Linear key the inbox and the queue spend (#241, #264), put in
+    // here rather than with `security` in a terminal. It goes to the login
+    // keychain, never to settings.json, and the box is masked and cleared
+    // once it is handed over.
+    let linear = {
+        let ui = ui.clone();
+        let draft = signal(String::new());
+        let status = {
+            let ui = ui.clone();
+            move || {
+                SharedString::from(ui.read(|b| {
+                    let source = match b.linear_key {
+                        crate::inbox::KeySource::Env => "using LINEAR_API_KEY from the environment",
+                        crate::inbox::KeySource::Keychain => "key in keychain",
+                        crate::inbox::KeySource::None => "no key",
+                    };
+                    match &b.linear_key_note {
+                        Some(note) => format!("{source} · {note}"),
+                        None => source.to_string(),
+                    }
+                }))
+            }
+        };
+        let (submit, save, remove) = (ui.clone(), ui.clone(), ui.clone());
+        let save_draft = move |ui: &Ui, text: String| {
+            match crate::inbox::clean_key(&text) {
+                Ok(key) => {
+                    draft.set(String::new());
+                    crate::ui::app::set_linear_key(ui, Some(key));
+                }
+                Err(e) => ui.update(|b| b.linear_key_note = Some(e)),
+            }
+        };
+        let save_on_submit = save_draft.clone();
+        section("linear")
+            .child(
+                text_box(draft)
+                    .masked()
+                    .placeholder("lin_api_…")
+                    .on_submit(move |text| save_on_submit(&submit, text)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(button("save", || false, move || save_draft(&save, draft.get_untracked())))
+                    .child(button("remove", || false, move || crate::ui::app::set_linear_key(&remove, None))),
+            )
+            .child(label(status).text_size(px(metro::BODY)).text_color(move || palette().subtle))
+            .child(hint("linear → settings → security & access → personal api keys"))
+    };
+
     view()
         .child(section("background").child(themes))
         .child(
@@ -177,6 +229,7 @@ fn body(ui: &Ui) -> AnyElement {
         )
         .child(section("ui size").child(zoom_slider).child(presets))
         .child(section("subagent tiles").child(agents_slider).child(agent_presets))
+        .child(linear)
         .child(put_away)
         .child(newwork)
         .child(hint("⌘+ ⌘− ⌘0 · ⌘+wheel zoom · ⌘, toggles this panel · settings persist"))

@@ -452,6 +452,75 @@ pub fn read_key() -> Option<String> {
     from_env.or_else(keychain_key)
 }
 
+/// Where the key the board is using comes from, for the settings panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// `LINEAR_API_KEY` in the environment, which wins over the keychain.
+    Env,
+    /// The login keychain, as the settings panel puts it there.
+    Keychain,
+    None,
+}
+
+pub fn key_source() -> KeySource {
+    if std::env::var(KEY_ENV).ok().is_some_and(|k| !k.trim().is_empty()) {
+        KeySource::Env
+    } else if keychain_key().is_some() {
+        KeySource::Keychain
+    } else {
+        KeySource::None
+    }
+}
+
+/// What a pasted key looks like once its surroundings are gone: a
+/// personal key is `lin_api_` and forty-odd characters, never spaces.
+pub fn clean_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("empty key".into());
+    }
+    if key.chars().any(char::is_whitespace) {
+        return Err("a key has no spaces in it".into());
+    }
+    if !key.starts_with("lin_api_") {
+        return Err("a personal api key starts with lin_api_".into());
+    }
+    Ok(key.to_string())
+}
+
+/// Puts `key` in the login keychain under [`KEYCHAIN_SERVICE`], replacing
+/// whatever was there (`-U`). The keychain rather than `settings.json`:
+/// the settings file is plain text that gets opened in an editor (#267).
+pub fn save_key(raw: &str) -> Result<(), String> {
+    let key = clean_key(raw)?;
+    let account = std::env::var("USER").unwrap_or_else(|_| "claudmagi".into());
+    let out = Command::new("/usr/bin/security")
+        .args(["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", &account, "-l", "claudmagi linear api key", "-w", &key])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Takes the key out of the login keychain. Nothing there is not an error.
+pub fn delete_key() -> Result<(), String> {
+    let out = Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    // 44: errSecItemNotFound.
+    if out.status.success() || out.status.code() == Some(44) {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 fn keychain_key() -> Option<String> {
     let out = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
@@ -540,6 +609,16 @@ pub fn ask(body: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pasted key loses its surroundings, and anything that cannot be a
+    /// personal key is turned away before it reaches the keychain.
+    #[test]
+    fn a_pasted_key_is_trimmed_and_checked() {
+        assert_eq!(clean_key("  lin_api_abc123\n").as_deref(), Ok("lin_api_abc123"));
+        assert!(clean_key("").is_err());
+        assert!(clean_key("lin_api_ab c").is_err());
+        assert!(clean_key("sk-ant-xyz").is_err());
+    }
 
     fn body(nodes: &str) -> String {
         format!(
