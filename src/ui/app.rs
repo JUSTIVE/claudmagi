@@ -4,9 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::ImageSrc;
-use nsh_core::element::desktop::{main_window, quit};
+use nsh_core::element::desktop::{quit, set_quit_mode, window};
 use nsh_core::prelude::*;
 use nsh_metro::{label, palette as metro_palette};
 
@@ -30,53 +30,62 @@ pub fn App() -> impl IntoElement {
     // The embedded face the chrome is set in (#55), before anything is
     // built in it.
     let _ = register_font(crate::font::FONT_TTF.to_vec());
+    // Closing the board window quits the app, matching pre-v2 behavior.
+    set_quit_mode(QuitMode::LastWindowClosed);
     let board = Board::new();
     crate::ui::metro::init(&board.settings);
     let ui = Ui::new(board);
-    open_window();
     poll_sessions(ui.clone());
     poll_usage(ui.clone());
     poll_inbox(ui.clone());
     poll_todo(ui.clone());
     run_clock(ui.clone());
 
-    let keys = ui.clone();
-    let wheel = ui.clone();
-    let sized = ui.clone();
-    let bg = ui.clone();
-    view()
-        .flex_1()
-        .relative()
-        .overflow_hidden()
-        .bg(move || bg.read(|b| theme::hsla(b.palette().bg)))
-        .focusable(true)
-        .on_layout(move |r: &Bounds<Points>| {
-            let (w, h) = (f32::from(r.size.width), f32::from(r.size.height));
-            if sized.peek(|b| b.window) != (w, h) {
-                sized.update(|b| {
-                    b.resize(w, h);
-                    b.frame();
-                });
-            }
+    let (win_w, win_h) = initial_window_size();
+    window()
+        .id("main")
+        .title("claudmagi")
+        .default_size(size(px(win_w), px(win_h)))
+        .attributes(window_attributes())
+        .content(move || {
+            let keys = ui.clone();
+            let wheel = ui.clone();
+            let sized = ui.clone();
+            let bg = ui.clone();
+            view()
+                .flex_1()
+                .relative()
+                .overflow_hidden()
+                .bg(move || bg.read(|b| theme::hsla(b.palette().bg)))
+                .focusable(true)
+                .on_layout(move |r: &Bounds<Points>| {
+                    let (w, h) = (f32::from(r.size.width), f32::from(r.size.height));
+                    if sized.peek(|b| b.window) != (w, h) {
+                        sized.update(|b| {
+                            b.resize(w, h);
+                            b.frame();
+                        });
+                    }
+                })
+                .on_key_down(move |ev: &KeyEvent| on_key(&keys, ev))
+                .on_wheel(move |ev: &WheelEvent| {
+                    if ev.modifiers.cmd {
+                        // ⌘ + wheel zooms, like a browser.
+                        let dy = wheel_y(ev);
+                        let factor = (1.0 - dy / 300.0).clamp(0.8, 1.25);
+                        wheel.update(|b| b.zoom_by(factor));
+                    }
+                })
+                .child(board_view(ui.clone()))
+                .child(status_bar(ui.clone()))
+                // The titlebar strip moves the window as any Mac window's does
+                // (#171, #185); the traffic lights sit in it.
+                .child(view().absolute().top_0().left_0().right_0().h(px(crate::ui::state::GRAB_H)).bg(Hsla::transparent_black()).window_drag(true))
+                // Drawn after the strip so the strip's drag does not eat its press.
+                .child(inbox_badge(ui.clone()))
+                .child(panel::flyouts(ui.clone()))
+                .child(crate::ui::tiles::menu(ui.clone()))
         })
-        .on_key_down(move |ev: &KeyEvent| on_key(&keys, ev))
-        .on_wheel(move |ev: &WheelEvent| {
-            if ev.modifiers.cmd {
-                // ⌘ + wheel zooms, like a browser.
-                let dy = wheel_y(ev);
-                let factor = (1.0 - dy / 300.0).clamp(0.8, 1.25);
-                wheel.update(|b| b.zoom_by(factor));
-            }
-        })
-        .child(board_view(ui.clone()))
-        .child(status_bar(ui.clone()))
-        // The titlebar strip moves the window as any Mac window's does
-        // (#171, #185); the traffic lights sit in it.
-        .child(view().absolute().top_0().left_0().right_0().h(px(crate::ui::state::GRAB_H)).bg(Hsla::transparent_black()).window_drag(true))
-        // Drawn after the strip so the strip's drag does not eat its press.
-        .child(inbox_badge(ui.clone()))
-        .child(panel::flyouts(ui.clone()))
-        .child(crate::ui::tiles::menu(ui))
 }
 
 /// What fills a switched-on control in the chrome, and what reads on it.
@@ -138,16 +147,24 @@ fn inbox_badge(ui: Ui) -> AnyElement {
     .into_element()
 }
 
+/// Initial window size (`CLAUDMAGI_WINDOW=WxH` overrides the design size).
+fn initial_window_size() -> (f32, f32) {
+    std::env::var("CLAUDMAGI_WINDOW")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+        .unwrap_or((zoom::DESIGN_W, zoom::DESIGN_H))
+}
+
 /// The main window as the board wants it: no system title bar, the board
 /// drawn up to the top edge under the traffic lights (#167), and no smaller
 /// than the status bar and a column of tiles need.
-fn open_window() {
+fn window_attributes() -> WindowAttributes {
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
     let mut attributes = WindowAttributes::default();
     attributes.title_bar = Some(title_bar);
     attributes.min_size = Some(Some(size(px(520.), px(340.))));
-    main_window().set(attributes);
+    attributes
 }
 
 /// The board itself: the start screen, above the status bar.
