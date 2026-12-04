@@ -143,12 +143,17 @@ impl SessionSource for ClaudeSource {
         // Antigravity conversations carry their own subagents and titles,
         // and join before `attach_links` so Linear keys in their titles resolve.
         list.extend(self.antigravity.sessions());
-        self.attach_links(&mut list);
+        let mut want_prs = self.attach_links(&mut list);
         fold_parked_jobs(&mut list);
         // Cloud sessions come last and whole: they carry their own state and
         // have no transcript here for `attach_links` to read, so nothing
         // above applies to them (#120).
-        list.extend(self.resolve_cloud());
+        let (cloud, cloud_prs) = self.resolve_cloud();
+        list.extend(cloud);
+        // The whole board, in one word, as the last thing the snapshot does:
+        // the pool watches all of it until the next poll (#270).
+        want_prs.extend(cloud_prs);
+        self.prs.want(want_prs);
         list
     }
 
@@ -513,22 +518,22 @@ impl ClaudeSource {
     /// works in. Anything the tracker still cannot answer for stays in
     /// `prs_unanswered`, where the board says so rather than pretending the
     /// PR is absent (#112, #120).
-    fn resolve_cloud(&self) -> Vec<SessionInfo> {
+    fn resolve_cloud(&self) -> (Vec<SessionInfo>, Vec<pr::PrRef>) {
         let mut list = self.cloud.sessions();
         let named: Vec<pr::PrRef> = list.iter().flat_map(|s| s.prs_unanswered.clone()).collect();
         if named.is_empty() {
-            return list;
+            return (list, named);
         }
-        self.prs.want(named);
+        self.prs.ensure(&named);
         for s in &mut list {
             let refs = std::mem::take(&mut s.prs_unanswered);
             s.prs = refs.iter().filter_map(|id| self.prs.cached(id)).collect();
             s.prs_unanswered = refs.into_iter().filter(|id| self.prs.unanswered(id)).collect();
         }
-        list
+        (list, named)
     }
 
-    fn attach_links(&self, list: &mut [SessionInfo]) {
+    fn attach_links(&self, list: &mut [SessionInfo]) -> Vec<pr::PrRef> {
         let paths: Vec<Option<PathBuf>> = list.iter().map(|s| self.transcript(s)).collect();
         let mut want_prs = Vec::new();
         for (s, transcript) in list.iter_mut().zip(&paths) {
@@ -544,7 +549,9 @@ impl ClaudeSource {
         }
         // Naming what the board shows before reading it back means an eager
         // tracker has already fetched everything by the time we look (#64).
-        self.prs.want(want_prs);
+        // Only the eager one: the board's own poll says what it is watching
+        // once, at the end of the snapshot (#270).
+        self.prs.ensure(&want_prs);
         for (s, transcript) in list.iter_mut().zip(&paths) {
             let refs = self.prs.resolve(&s.session_id, &s.cwd, transcript.as_deref(), s.context_since);
             s.prs = refs.iter().filter_map(|id| self.prs.cached(id)).collect();
@@ -573,6 +580,7 @@ impl ClaudeSource {
             let name = s.label();
             s.ticket = self.tickets.pick(&s.session_id, &name, t);
         }
+        want_prs
     }
 
     fn subagents_for(&self, session: &SessionInfo) -> Vec<SubagentInfo> {

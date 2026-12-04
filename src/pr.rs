@@ -842,21 +842,60 @@ impl Tracker {
         self.shared.seen.lock().is_ok_and(|seen| matches!(seen.get(id), Some((None, _))))
     }
 
-    /// Declares the refs the board is showing. In eager mode every missing or
-    /// stale one is fetched before returning; otherwise the worker picks them
-    /// up and the board sees them on a later poll.
+    /// Declares the refs the board is showing — **the whole board, once a
+    /// snapshot**. In eager mode every missing or stale one is fetched
+    /// before returning; otherwise the worker picks them up and the board
+    /// sees them on a later poll.
+    ///
+    /// It replaces rather than adds, so a session that closed stops being
+    /// refreshed — which is why it must be the snapshot's last word on the
+    /// subject. Naming a part of the board here leaves the workers able to
+    /// see only that part until the next poll, and a worker that is asleep
+    /// through the few milliseconds the whole board is named gets through
+    /// about one pull request a minute (#270). For a part, use [`ensure`].
+    ///
+    /// [`ensure`]: Self::ensure
     pub fn want(&self, refs: Vec<PrRef>) {
         if let Ok(mut wanted) = self.shared.wanted.lock() {
             *wanted = refs;
         }
         if self.eager {
-            while let Some(id) = self.shared.claim() {
-                let got = fetch(&id);
-                self.shared.store(id, got);
-            }
+            self.drain();
             return;
         }
         self.start_workers();
+    }
+
+    /// Fetches `refs` **now** so the caller can read them back in the same
+    /// breath — the one-shot diagnostics do that (#64).
+    ///
+    /// Only in eager mode. The board's own poll reads back whatever the
+    /// pool has by then and names everything once at the end, so here this
+    /// does nothing rather than telling the workers to watch a part of the
+    /// board (#270).
+    pub fn ensure(&self, refs: &[PrRef]) {
+        if !self.eager {
+            return;
+        }
+        if let Ok(mut wanted) = self.shared.wanted.lock() {
+            *wanted = refs.to_vec();
+        }
+        self.drain();
+    }
+
+    /// Fetches on this thread until nothing is left to claim.
+    fn drain(&self) {
+        while let Some(id) = self.shared.claim() {
+            let got = fetch(&id);
+            self.shared.store(id, got);
+        }
+    }
+
+    /// What the pool is watching, for the guard that this is the whole
+    /// board and not a part of it (#270).
+    #[cfg(test)]
+    fn watching(&self) -> Vec<PrRef> {
+        self.shared.wanted.lock().map(|w| w.clone()).unwrap_or_default()
     }
 
     fn start_workers(&self) {
@@ -885,6 +924,36 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pr_ref(n: u32) -> PrRef {
+        PrRef { repo: "o/r".into(), number: n }
+    }
+
+    /// Naming a part of the board must not take the rest out of the pool's
+    /// sight (#270).
+    ///
+    /// `want` replaces on purpose — a session that closed has to stop being
+    /// refreshed — so a second call in the middle of a snapshot left the
+    /// workers watching a one-element list for all but a few milliseconds
+    /// of every second, and the board grew a pull request tile about once a
+    /// minute. What the middle of a snapshot needs is `ensure`, which is
+    /// the eager tracker's business and nobody else's.
+    #[test]
+    fn naming_a_part_of_the_board_does_not_take_the_rest_out_of_sight() {
+        let board = vec![pr_ref(1), pr_ref(2), pr_ref(3)];
+        let tracker = Tracker::default();
+        tracker.want(board.clone());
+        assert_eq!(tracker.watching(), board);
+
+        // What `resolve_cloud` does half way through a snapshot.
+        tracker.ensure(&[pr_ref(9)]);
+        assert_eq!(tracker.watching(), board, "the pool still sees the whole board");
+
+        // And `want` is still the replacement it says it is: the next
+        // snapshot's word is the whole word.
+        tracker.want(vec![pr_ref(2)]);
+        assert_eq!(tracker.watching(), vec![pr_ref(2)], "a session that went is not asked about again");
+    }
 
     /// Writes a transcript and scans it, the way the board does.
     fn scan(lines: &[String]) -> Vec<u32> {
