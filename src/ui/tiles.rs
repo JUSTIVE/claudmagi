@@ -727,7 +727,7 @@ fn shows(b: &Board, key: &TileKey) -> Option<Shows> {
 /// One function for both pages, so a ticket reads the same whether a
 /// session is on it or it is still waiting to be picked up (#264).
 fn ticket_shows(t: &crate::ticket::Ticket, inks: Inks) -> Shows {
-    let (fill, ink) = inks.on(ink::floor_color(ink::ticket_color(t, inks.pal), inks.pal));
+    let (fill, ink) = inks.on(ink::floor_color(ink::ticket_color(inks.pal), inks.pal));
     let state = if t.state_name.is_empty() {
         t.status.map(|st| st.short().to_lowercase()).unwrap_or_default()
     } else {

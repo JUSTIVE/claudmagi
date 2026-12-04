@@ -30,14 +30,23 @@ pub fn floor_color(c: Rgba, pal: Palette) -> Rgba {
     theme::deepened(theme::over(c, pal.bg), pal.bg, READABLE)
 }
 
-pub fn ticket_color(t: &crate::ticket::Ticket, pal: Palette) -> Rgba {
-    use crate::ticket::Status;
-    match t.status {
-        Some(Status::Started) => pal.text_idle,
-        Some(Status::Done) => pal.done,
-        Some(Status::Cancelled) | None => theme::with_alpha(pal.ink, 0.45),
-        Some(_) => theme::with_alpha(pal.ink, 0.7),
-    }
+/// The fill of a ticket's tile: **one quiet colour, whatever its state**
+/// (#272).
+///
+/// It used to be a traffic light of its own — amber in progress, green
+/// done — and that put the ticket family on the same wheel as the pull
+/// request family, where there is no room: in progress came out 9° from
+/// checks-running and done 3° from open, each pair at contrast 1.00, which
+/// is two colours nobody can tell apart (#217 is the same trap, found
+/// between two greens).
+///
+/// The ticket gives the wheel up rather than the pull request, because the
+/// tile **already says its state in words** at its foot (`in progress`,
+/// `🔨진행 중`): the board was saying one thing in two places. Colour is
+/// kept for where it is the only signal there is (#57) — a pull request,
+/// which says nothing else.
+pub fn ticket_color(pal: Palette) -> Rgba {
+    theme::with_alpha(pal.ink, 0.7)
 }
 
 /// How far round the wheel a published page sits from the board's green:
@@ -112,6 +121,66 @@ pub fn pr_color(p: &crate::pr::Pr, pal: Palette) -> Rgba {
 mod tests {
     use super::*;
     use nsh_core::prelude::Hsla;
+
+    /// How far apart two of the board's fills must stand on the wheel to be
+    /// told apart at a glance (#272). Nine degrees is what `진행 중` and
+    /// checks-running were, and nobody could.
+    const APART: f32 = 25.0;
+
+    /// Every fill the board paints a tile with, and whether it is one of
+    /// the board's **said** colours or one of its quiet ones.
+    ///
+    /// The quiet ones are the board's own ink, thinned: they are what a
+    /// tile wears when there is nothing to say about it, and several
+    /// things have nothing to say, so they are allowed to look alike.
+    fn fills(pal: Palette) -> Vec<(&'static str, Rgba, bool)> {
+        let quiet = |a: f32| (floor_color(theme::with_alpha(pal.ink, a), pal), false);
+        let said = |c: Rgba| (floor_color(c, pal), true);
+        let rows = [
+            ("ticket", quiet(0.7)),
+            ("draft", quiet(0.7)),
+            ("closed", quiet(0.35)),
+            ("pr open", said(pal.text_on)),
+            ("pr approved", said(theme::turned_hue(pal.text_on, APPROVED_HUE))),
+            ("pr failing", said(pal.alarm)),
+            ("pr checks running", said(pal.busy)),
+            ("pr merging", said(theme::turned_hue(pal.merged, MERGING_HUE))),
+            ("pr merged", said(pal.merged)),
+            ("page", said(artifact_color(pal))),
+        ];
+        rows.into_iter().map(|(n, (c, said))| (n, c, said)).collect()
+    }
+
+    /// No two of the board's colours sit close enough to be mistaken for
+    /// each other (#272).
+    ///
+    /// The board paints a tile with one thing and one thing only — colour
+    /// is the whole signal (#57) — so two signals wearing the same colour
+    /// is the board lying. `floor_color` drives every fill to the same
+    /// weight so that a label reads on it, which is exactly why **hue is
+    /// all that is left** to tell them apart (#217, #224): two of them a
+    /// few degrees apart are one colour.
+    ///
+    /// The quiet ones are exempt: they are the board having nothing to say,
+    /// which is not a signal that can be confused with another.
+    #[test]
+    fn no_two_of_the_board_s_colours_can_be_mistaken_for_each_other() {
+        for pal in [theme::PALETTE, theme::DARK, theme::ORANGE] {
+            let said: Vec<(&str, Rgba)> = fills(pal).into_iter().filter(|(_, _, s)| *s).map(|(n, c, _)| (n, c)).collect();
+            assert!(said.len() >= 7, "the board says more than this");
+            for (i, (an, ac)) in said.iter().enumerate() {
+                for (bn, bc) in said.iter().skip(i + 1) {
+                    let hue = |c: Rgba| -> f32 { Hsla::from(c).h * 360.0 };
+                    let turn = (hue(*ac) - hue(*bc)).abs();
+                    let turn = turn.min(360.0 - turn);
+                    assert!(
+                        turn >= APART,
+                        "{an} ({ac:?}) and {bn} ({bc:?}) are {turn:.0}° apart, which is one colour"
+                    );
+                }
+            }
+        }
+    }
 
     /// A fill goes darker, not muddier (#236). The paint's hue and chroma
     /// survive the contrast floor, and the floor is still cleared — mixing
