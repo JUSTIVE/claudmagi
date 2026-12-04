@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{quit, set_quit_mode, window};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_metro::{label, palette as metro_palette};
 
@@ -14,6 +15,7 @@ use crate::settings::BoardTheme;
 use crate::zoom;
 use crate::theme;
 use crate::ui::metro::BODY;
+use crate::ui::palette::Move;
 use crate::ui::panel::{self, Which};
 use crate::ui::state::{Board, Mode, STATUS_H, Tab, Ui};
 use crate::inbox;
@@ -35,6 +37,10 @@ pub fn App() -> impl IntoElement {
     let board = Board::new();
     crate::ui::metro::init(&board.settings);
     let ui = Ui::new(board);
+    // The keys the search needs while its field has the keyboard focus
+    // (#269): a focused field keeps the rest, so these cannot ride on the
+    // board's own `on_key_down`.
+    search_keys(ui.clone());
     poll_sessions(ui.clone());
     poll_usage(ui.clone());
     poll_inbox(ui.clone());
@@ -191,16 +197,6 @@ fn wheel_y(ev: &WheelEvent) -> f32 {
 fn on_key(ui: &Ui, ev: &KeyEvent) {
     let cmd = ev.modifiers.cmd;
     let key = ev.key.as_ref();
-    // ⌘K opens and closes the search; while it is open its field has the
-    // keys (#71).
-    if cmd && key.eq_ignore_ascii_case("k") {
-        ui.update(|b| crate::ui::palette::toggle(b));
-        return;
-    }
-    if ui.peek(|b| b.palette.open) {
-        crate::ui::palette::key(ui, ev);
-        return;
-    }
     let Some(command) = command(key, cmd) else { return };
     let quit = ui.update(|b| {
         match command {
@@ -223,6 +219,31 @@ fn on_key(ui: &Ui, ev: &KeyEvent) {
     });
     if quit {
         quit_app();
+    }
+}
+
+/// The search's own keys, bound app-wide so that they fire **while its
+/// field has the keyboard focus** (#269).
+///
+/// ⌘K opens and closes it (#71); ↑ and ↓ move the row under the selection,
+/// which the field cannot do for itself — one line has no up and no down to
+/// go to. They are let through rather than consumed, so with the search
+/// shut they still scroll the board. Return and Escape are not here: the
+/// field reports those itself.
+fn search_keys(ui: Ui) {
+    let toggle = ui.clone();
+    on_key_with(
+        "mod+k",
+        KeyOptions { when: When::Always, ..KeyOptions::default() },
+        move |_: &str| toggle.update(|b| crate::ui::palette::toggle(b)),
+    );
+    for (stroke, how) in [("up", Move::Up), ("down", Move::Down)] {
+        let step = ui.clone();
+        on_key_with(
+            stroke,
+            KeyOptions { when: When::Always, repeat: true, pass_through: true, ..KeyOptions::default() },
+            move |_: &str| step.update(|b| crate::ui::palette::step(b, how)),
+        );
     }
 }
 

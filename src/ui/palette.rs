@@ -10,7 +10,7 @@
 //! on top of the base. Typing `pjm-20` puts the tickets that carry it whole
 //! above anything that merely owns those six letters somewhere.
 
-use nsh_core::element::ImageSrc;
+use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 use nsh_metro::{FlyoutWidth, label, palette as metro_palette};
 
@@ -514,42 +514,48 @@ fn entries(b: &Board) -> Vec<Entry> {
 
 /// Keys while the search is open. Everything lands here, so `t` types a `t`
 /// instead of opening the test panel.
-pub fn key(ui: &Ui, ev: &KeyEvent) {
-    let mods = &ev.modifiers;
-    let key = ev.key.as_ref();
-    let picked = ui.update(|b| {
-        match key {
-            "Escape" => {
-                b.palette.open = false;
-                b.palette.results.clear();
-                return None;
-            }
-            "Enter" => return pick(b),
-            "ArrowUp" => {
-                b.palette.selected = b.palette.selected.saturating_sub(1);
-                return None;
-            }
-            "ArrowDown" => {
-                let last = b.palette.results.len().saturating_sub(1);
-                b.palette.selected = (b.palette.selected + 1).min(last);
-                return None;
-            }
-            "Backspace" if mods.cmd || mods.alt => b.palette.query.clear(),
-            "Backspace" => {
-                b.palette.query.pop();
-            }
-            // A modified key is a command, not typing, and named keys never
-            // read as text.
-            text if !mods.cmd && !mods.ctrl && text.chars().count() == 1 && !text.chars().any(char::is_control) => {
-                b.palette.query.push_str(text)
-            }
-            _ => return None,
-        }
-        b.palette.selected = 0;
-        refresh(b);
-        None
-    });
-    if let Some(action) = picked {
+/// Which way a key moves the selection, where it moves it at all (#269).
+///
+/// Typing is the field's now; what is left here is the list under it, and
+/// the two keys that move it cannot be the field's — a single line has no
+/// up and no down to go to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+}
+
+/// Moves the selection, keeping it on the list.
+pub fn step(b: &mut Board, how: Move) {
+    if !b.palette.open {
+        return;
+    }
+    b.palette.selected = match how {
+        Move::Up => b.palette.selected.saturating_sub(1),
+        Move::Down => (b.palette.selected + 1).min(b.palette.results.len().saturating_sub(1)),
+    };
+}
+
+/// What was typed, from the field itself (#269): the text as the input
+/// method finished it, not a key at a time.
+pub fn typed(b: &mut Board, text: &str) {
+    if b.palette.query == text {
+        return;
+    }
+    b.palette.query = text.to_string();
+    b.palette.selected = 0;
+    refresh(b);
+}
+
+/// Puts the search away without taking the row under the selection.
+pub fn close(b: &mut Board) {
+    b.palette.open = false;
+    b.palette.results.clear();
+}
+
+/// Takes the selected row, from the field's return key.
+pub fn submit(ui: &Ui) {
+    if let Some(action) = ui.update(pick) {
         run(ui, action);
     }
 }
@@ -573,17 +579,68 @@ fn run(ui: &Ui, action: Action) {
 /// edge the settings and the test tools wear, at the wider of Metro's two
 /// widths because a row here is a node and a line about it.
 pub fn panel(ui: &Ui) -> AnyElement {
-    flyout(ui, Which::Search, FlyoutWidth::Wide, |_| "search".into(), |ui| {
-        let ui = ui.clone();
-        dynamic(move || body(&ui))
-    })
+    flyout(ui, Which::Search, FlyoutWidth::Wide, |_| "search".into(), |ui| body(ui))
 }
 
+/// The panel: the field, built **once** when the panel opens, and the rows
+/// under it, rebuilt whenever the board changes.
+///
+/// The field cannot sit in that rebuild (#269). It is a native editor now,
+/// and a rebuild throws it away and makes another — which, a second into
+/// composing a syllable, would throw the composition away with it. So it is
+/// built once and **binds** what changes, as every panel here does.
 fn body(ui: &Ui) -> AnyElement {
-    let (fits, query, selected, results, theme, orange) = ui.read(|b| {
+    let rows = ui.clone();
+    view().child(field(ui)).child(dynamic(move || results(&rows))).into_element()
+}
+
+/// The query line: a real text field (#269).
+fn field(ui: &Ui) -> AnyElement {
+    let (change, submit_ui, press) = (ui.clone(), ui.clone(), ui.clone());
+    let (value, rule, ink, faint, accent) = (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
+    let at = |ui: Ui, a: f32| move || theme::hsla(theme::with_alpha(ui.read(|b| b.palette()).ink, a));
+    let accent = move || {
+        let orange = accent.read(|b| b.settings.theme == crate::settings::BoardTheme::Orange);
+        if orange { theme::hsla(accent.read(|b| b.palette()).packet) } else { metro_palette().accent }
+    };
+    let caret = accent.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b(px(1.))
+        .border_color(at(rule, 0.15))
+        .child(label("⌘k").flex_shrink_0().text_size(px(11.)).text_color(accent))
+        .child(
+            input()
+                .value(move || value.read(|b| b.palette.query.clone()))
+                .placeholder("찾을 것")
+                .placeholder_color(at(faint, 0.35))
+                .caret_color(caret)
+                .auto_focus(true)
+                .on_change(move |text: &str| change.update(|b| typed(b, text)))
+                .on_submit(move |_: &str| submit(&submit_ui))
+                // Escape is the field's to report: with the focus here the
+                // board's own keys never run (#269).
+                .on_key_press(move |key: &str| {
+                    if key == "Escape" {
+                        press.update(close);
+                    }
+                })
+                .flex_1()
+                .h(px(16.))
+                .text_size(px(11.))
+                .text_color(at(ink, 0.85)),
+        )
+        .into_element()
+}
+
+fn results(ui: &Ui) -> AnyElement {
+    let (fits, selected, results, theme, orange) = ui.read(|b| {
         (
             rows_that_fit(b.window.1),
-            b.palette.query.clone(),
             b.palette.selected,
             b.palette.results.clone(),
             b.palette(),
@@ -678,22 +735,7 @@ fn body(ui: &Ui) -> AnyElement {
         list = list.child(row);
     }
 
-    // The query line reads as a field: the key that opened the panel, what
-    // has been typed, and the way back out of it.
-    let field = view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .px(px(12.))
-        .py(px(8.))
-        .border_b(px(1.))
-        .border_color(rule)
-        .child(label("⌘k").flex_shrink_0().text_size(px(11.)).text_color(accent))
-        .child(label(format!("{query}▌")).flex_1().text_size(px(11.)).text_color(at(0.85)))
-        .children((!query.is_empty()).then(|| label("⌫ 지우기").flex_shrink_0().text_size(px(10.)).text_color(at(0.4))));
-
     view()
-        .child(field)
         .child(if empty {
             view().px(px(12.)).py(px(8.)).child(label("찾는 노드가 없습니다").text_size(px(11.)).text_color(at(0.45)))
         } else {
@@ -935,6 +977,81 @@ mod tests {
             action: Action::Session(owner),
             fields: fields.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    /// A board with the search open over `n` rows.
+    fn searching(n: usize) -> Board {
+        let mut b = Board::new();
+        b.palette.open = true;
+        b.palette.results = (0..n).map(|i| entry(i, Kind::Session, &format!("S-{i}"), &[])).collect();
+        b
+    }
+
+    /// The field hands over **the whole text**, not a key at a time (#269).
+    ///
+    /// This is the thing a key handler could never do: an input method
+    /// takes three keys to make `한` and reports the syllable it has so far,
+    /// over and over, until it is done. A handler that appended would spell
+    /// `ㅎ하한한글`; the query is whatever the field now holds.
+    #[test]
+    fn what_the_field_says_is_the_query_whole() {
+        let mut b = searching(0);
+        for composing in ["ㅎ", "하", "한", "한ㄱ", "한그", "한글"] {
+            typed(&mut b, composing);
+            assert_eq!(b.palette.query, composing, "the query mirrors the field");
+        }
+        typed(&mut b, "한");
+        assert_eq!(b.palette.query, "한", "a shorter text replaces rather than appends");
+        typed(&mut b, "");
+        assert_eq!(b.palette.query, "", "and an emptied field empties it");
+    }
+
+    /// Typing goes back to the top of the list, and an unchanged text
+    /// leaves the selection where it is — the field repeats itself while an
+    /// input method is composing.
+    #[test]
+    fn typing_goes_back_to_the_top_but_a_repeat_does_not() {
+        let mut b = searching(4);
+        b.palette.selected = 3;
+        typed(&mut b, "한");
+        assert_eq!(b.palette.selected, 0, "a changed query starts at the top");
+        b.palette.selected = 2;
+        typed(&mut b, "한");
+        assert_eq!(b.palette.selected, 2, "the same text again is not typing");
+    }
+
+    /// ↑ and ↓ stay on the list, and do nothing with the search shut
+    /// (they are let through to the board then) (#269).
+    #[test]
+    fn the_arrows_stay_on_the_list() {
+        let mut b = searching(3);
+        step(&mut b, Move::Up);
+        assert_eq!(b.palette.selected, 0, "the top does not go above itself");
+        for want in [1, 2, 2] {
+            step(&mut b, Move::Down);
+            assert_eq!(b.palette.selected, want, "the last row does not go past itself");
+        }
+        step(&mut b, Move::Up);
+        assert_eq!(b.palette.selected, 1);
+
+        let mut empty = searching(0);
+        step(&mut empty, Move::Down);
+        assert_eq!(empty.palette.selected, 0, "nothing to move on");
+
+        let mut shut = searching(3);
+        shut.palette.open = false;
+        shut.palette.selected = 1;
+        step(&mut shut, Move::Down);
+        assert_eq!(shut.palette.selected, 1, "with the search shut the arrows are the board's");
+    }
+
+    /// Escape puts the search away and leaves nothing behind.
+    #[test]
+    fn escape_closes_and_clears() {
+        let mut b = searching(3);
+        close(&mut b);
+        assert!(!b.palette.open);
+        assert!(b.palette.results.is_empty());
     }
 
     /// One lane's worth of board: the session, its issue, its pull request.
