@@ -159,6 +159,115 @@ impl Ticket {
     }
 }
 
+/// How many keys go in one Linear request. The board shows a dozen or so
+/// tickets; this is the ceiling, not the expectation, and what will not fit
+/// is asked for on the next turn of the worker.
+const MAX_BATCH: usize = 40;
+
+/// The issues for `keys`, in the order asked, each `None` where nothing
+/// could be found (#271).
+///
+/// **Linear first, when the board has a key of its own** (#241): the ticket
+/// is Linear's to say and asking it does not depend on whether the Orca app
+/// happens to be open. Orca is what is left when there is no key, and what
+/// is fallen back to when the request fails — a board that says nothing
+/// about a ticket is worse than one asking a second time (#58).
+pub fn fetch_many(keys: &[String]) -> Vec<(String, Option<Ticket>)> {
+    if crate::inbox::read_key().is_some() {
+        if let Some(found) = from_linear(keys) {
+            return found;
+        }
+    }
+    keys.iter().map(|k| (k.clone(), fetch(k))).collect()
+}
+
+/// The one request: every key's **number**, narrowed to the teams they
+/// name. `None` when Linear could not be asked or would not answer.
+///
+/// Not one aliased `issue(id:)` per key, which is the obvious shape and the
+/// wrong one: the board asks about things that only look like keys
+/// (`key_shaped` is loose on purpose, and `YOSHI-60` is the example the
+/// code keeps), and one alias answering `Entity not found` takes the whole
+/// query down with it — `data` comes back null and **every** ticket on the
+/// board empties. A filter simply does not return what is not there.
+fn from_linear(keys: &[String]) -> Option<Vec<(String, Option<Ticket>)>> {
+    let asked: Vec<&String> = keys.iter().take(MAX_BATCH).collect();
+    let body = linear_query(&asked)?;
+    let answer = crate::inbox::ask(&body).ok()?;
+    let found = parse_linear(&answer)?;
+    Some(match_back(keys, &found))
+}
+
+/// Puts the answers back against the keys that were asked for, in that
+/// order. A key nothing came back for is `None` — **not** whichever issue
+/// shares its number: the filter asks by number across the teams named, so
+/// `COOKI-60` and `DATA-60` come back when the board asked about
+/// `YOSHI-60`, and the key is the only thing that tells them apart.
+fn match_back(keys: &[String], found: &[Ticket]) -> Vec<(String, Option<Ticket>)> {
+    keys.iter().map(|k| (k.clone(), found.iter().find(|t| t.key == *k).cloned())).collect()
+}
+
+/// The GraphQL body for `keys`, or `None` when none of them is shaped like
+/// an issue key at all.
+fn linear_query(keys: &[&String]) -> Option<String> {
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut teams: Vec<&str> = Vec::new();
+    for key in keys {
+        let Some((team, number)) = key.split_once('-') else { continue };
+        let Ok(number) = number.parse::<u64>() else { continue };
+        if !numbers.contains(&number) {
+            numbers.push(number);
+        }
+        if !teams.contains(&team) {
+            teams.push(team);
+        }
+    }
+    if numbers.is_empty() {
+        return None;
+    }
+    let numbers = numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let teams = teams.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
+    let query = format!(
+        "query {{ issues(first: 250, filter: {{ number: {{ in: [{numbers}] }}, team: {{ key: {{ in: [{teams}] }} }} }}) \
+{{ nodes {{ identifier title url state {{ name type }} }} }} }}"
+    );
+    Some(serde_json::json!({ "query": query }).to_string())
+}
+
+/// The tickets in a Linear answer. `None` when the body is not one — a
+/// GraphQL error arrives with HTTP 200, so the body is the only thing that
+/// says whether the answer is any good (#241).
+fn parse_linear(body: &str) -> Option<Vec<Ticket>> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v.get("errors").is_some_and(|e| !e.as_array().is_none_or(|a| a.is_empty())) {
+        return None;
+    }
+    let nodes = v.get("data")?.get("issues")?.get("nodes")?.as_array()?;
+    Some(
+        nodes
+            .iter()
+            .filter_map(|n| {
+                let text = |v: Option<&serde_json::Value>, k: &str| {
+                    v.and_then(|v| v.get(k)).and_then(|s| s.as_str()).unwrap_or_default().to_string()
+                };
+                let key = text(Some(n), "identifier");
+                if key.is_empty() {
+                    return None;
+                }
+                let state = n.get("state");
+                Some(Ticket {
+                    key,
+                    workspace: None,
+                    status: state.and_then(|s| s.get("type")).and_then(|t| t.as_str()).and_then(Status::from_type),
+                    state_name: text(state, "name"),
+                    title: text(Some(n), "title"),
+                    canonical_url: n.get("url").and_then(|u| u.as_str()).map(|s| s.to_string()),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Asks Orca for one issue. `None` when Orca is closed, the CLI is missing, or
 /// the key does not resolve — all of which just mean "no status on the node".
 pub fn fetch(key: &str) -> Option<Ticket> {
@@ -315,11 +424,12 @@ struct Shared {
 }
 
 impl Shared {
-    /// One worker only here: `orca` talks to a single local app, and asking
-    /// it three things at once buys nothing.
-    fn due(&self) -> Option<String> {
-        let wanted = self.wanted.lock().ok()?;
-        let seen = self.seen.lock().ok()?;
+    /// Every key that wants asking, never-answered first. One worker only
+    /// here, so nothing else can take them while it holds them — and since
+    /// Linear answers for a whole batch in one request (#271), taking them
+    /// one at a time would be a request each.
+    fn due(&self) -> Vec<String> {
+        let (Ok(wanted), Ok(seen)) = (self.wanted.lock(), self.seen.lock()) else { return Vec::new() };
         let now = Instant::now();
         let stale = |key: &String| {
             seen.get(key).is_some_and(|(hit, at)| {
@@ -327,7 +437,15 @@ impl Shared {
                 now.duration_since(*at) >= ttl
             })
         };
-        wanted.iter().find(|k| !seen.contains_key(*k)).or_else(|| wanted.iter().find(|k| stale(k))).cloned()
+        let unasked = wanted.iter().filter(|k| !seen.contains_key(*k));
+        let aged = wanted.iter().filter(|k| stale(k));
+        let mut out: Vec<String> = Vec::new();
+        for key in unasked.chain(aged) {
+            if !out.contains(key) {
+                out.push(key.clone());
+            }
+        }
+        out
     }
 
     fn store(&self, key: String, issue: Option<Ticket>) {
@@ -414,11 +532,15 @@ impl Tracker {
             *wanted = keys;
         }
         if self.eager {
-            while let Some(key) = self.shared.due() {
-                let got = fetch(&key);
-                self.shared.store(key, got);
+            loop {
+                let due = self.shared.due();
+                if due.is_empty() {
+                    return;
+                }
+                for (key, got) in fetch_many(&due) {
+                    self.shared.store(key, got);
+                }
             }
-            return;
         }
         self.start_worker();
     }
@@ -432,12 +554,13 @@ impl Tracker {
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             loop {
-                match shared.due() {
-                    Some(key) => {
-                        let got = fetch(&key);
-                        shared.store(key, got);
-                    }
-                    None => std::thread::sleep(IDLE),
+                let due = shared.due();
+                if due.is_empty() {
+                    std::thread::sleep(IDLE);
+                    continue;
+                }
+                for (key, got) in fetch_many(&due) {
+                    shared.store(key, got);
                 }
             }
         });
@@ -454,6 +577,102 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn answer(rows: &str) -> String {
+        format!("{{\"data\":{{\"issues\":{{\"nodes\":[{rows}]}}}}}}")
+    }
+
+    fn row(key: &str, state: &str, kind: &str, title: &str) -> String {
+        format!(
+            "{{\"identifier\":\"{key}\",\"title\":\"{title}\",\
+\"url\":\"https://linear.app/cookieplace/issue/{key}/t\",\
+\"state\":{{\"name\":\"{state}\",\"type\":\"{kind}\"}}}}"
+        )
+    }
+
+    /// One request for the whole board, asked by **number and team** (#271).
+    ///
+    /// Never one aliased `issue(id:)` per key: the board asks about things
+    /// that only look like keys, and one alias answering `Entity not found`
+    /// empties every ticket on the board. A filter leaves out what is not
+    /// there.
+    #[test]
+    fn the_whole_board_s_tickets_are_asked_for_at_once() {
+        let asked = keys(&["DEV-6508", "PJM-3341", "DEV-6519", "YOSHI-60"]);
+        let body = linear_query(&asked.iter().collect::<Vec<_>>()).expect("a query");
+        for wanted in ["issues(", "number:", "6508", "3341", "6519", "60", "identifier", "title"] {
+            assert!(body.contains(wanted), "{wanted} missing from {body}");
+        }
+        // The teams stand inside the team clause, which is what keeps the
+        // answer down to the ones the board asked about.
+        assert!(
+            body.contains(r#"team: { key: { in: [\"DEV\", \"PJM\", \"YOSHI\"] } }"#),
+            "the teams are not narrowing anything: {body}"
+        );
+        assert!(!body.contains("issue(id:"), "an alias per key is the shape that breaks: {body}");
+        assert_eq!(body.matches("6508").count(), 1, "a number is asked for once");
+        assert!(linear_query(&[]).is_none(), "nothing to ask about");
+        assert!(linear_query(&[&"NOTAKEY".to_string()]).is_none(), "and nothing key-shaped either");
+    }
+
+    /// The answer goes back against the key that was asked for. A number
+    /// another team also uses is **not** that key's ticket.
+    #[test]
+    fn an_answer_belongs_to_the_key_that_asked_for_it() {
+        let found = parse_linear(&answer(&[
+            row("DEV-6508", "In Progress", "started", "the real one"),
+            row("COOKI-60", "Backlog", "backlog", "somebody else's sixty"),
+            row("DATA-60", "Todo", "unstarted", "and another"),
+        ]
+        .join(",")))
+        .expect("a good answer");
+        let got = match_back(&keys(&["DEV-6508", "YOSHI-60"]), &found);
+        assert_eq!(got[0].0, "DEV-6508");
+        let ticket = got[0].1.as_ref().expect("the one that was asked about");
+        assert_eq!(ticket.title, "the real one");
+        assert_eq!(ticket.status, Some(Status::Started));
+        assert_eq!(ticket.state_name, "In Progress");
+        assert_eq!(ticket.app_url().as_deref(), Some("linear://cookieplace/issue/DEV-6508"));
+        assert_eq!(got[1], ("YOSHI-60".into(), None), "two issues share its number and neither is it");
+    }
+
+    /// The worker takes **every** key that wants asking, not one (#271):
+    /// Linear answers for a whole batch in one request, so taking them one
+    /// at a time would be a request each. Never-answered first — a ticket
+    /// the board has nothing at all for is one it is quietly lying about —
+    /// and no key twice, however often the board named it.
+    #[test]
+    fn the_worker_takes_every_key_that_wants_asking() {
+        let shared = Shared::default();
+        *shared.wanted.lock().unwrap() = keys(&["DEV-1", "PJM-2", "DEV-1", "DEV-3"]);
+        assert_eq!(shared.due(), keys(&["DEV-1", "PJM-2", "DEV-3"]), "each one once");
+
+        shared.store("PJM-2".into(), None);
+        shared.store("DEV-3".into(), Some(Ticket::new("DEV-3".into(), None)));
+        assert_eq!(shared.due(), keys(&["DEV-1"]), "what has an answer is left alone until it ages");
+
+        shared.store("DEV-1".into(), Some(Ticket::new("DEV-1".into(), None)));
+        assert!(shared.due().is_empty(), "nothing to ask about");
+    }
+
+    /// A GraphQL error arrives with HTTP 200, and an unreadable answer must
+    /// not pass for an empty board: `None` is what sends the caller to Orca
+    /// (#58) instead of emptying every tile.
+    #[test]
+    fn a_broken_answer_is_not_an_empty_one() {
+        assert!(parse_linear("{\"data\":null,\"errors\":[{\"message\":\"Entity not found: Issue\"}]}").is_none());
+        // Linear answers partly, and says so. Half a board is not an
+        // answer: Orca gets asked instead (#58).
+        let partial = format!("{{\"data\":{{\"issues\":{{\"nodes\":[{}]}}}},\"errors\":[{{\"message\":\"nope\"}}]}}", row("DEV-1", "Todo", "unstarted", "t"));
+        assert!(parse_linear(&partial).is_none(), "an answer with errors in it is not one");
+        assert!(parse_linear("not json").is_none());
+        assert!(parse_linear("{\"data\":{}}").is_none());
+        assert_eq!(parse_linear(&answer("")).map(|t| t.len()), Some(0), "an empty list is an answer");
+    }
 
     /// The same rule as the pull request side (#152): what a repo loads into
     /// every session is not that session's work. A memory index linking an
