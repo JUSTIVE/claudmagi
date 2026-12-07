@@ -699,8 +699,16 @@ fn parse_pr(id: &PrRef, v: &serde_json::Value) -> Pr {
     }
 }
 
-/// Hands a PR URL to the browser (#57).
+/// Hands a URL to whatever opens it (#57) — but a page Chrome already has
+/// open is **gone to** rather than opened again (#273).
+///
+/// `open` is still what opens it: going to a tab is the thing that can be
+/// skipped, and every way of not being able to (no permission, no Chrome,
+/// another browser) comes back here.
 pub fn open(url: &str) -> std::io::Result<bool> {
+    if crate::browser::show(url) {
+        return Ok(true);
+    }
     Command::new("open").arg(url).status().map(|st| st.success())
 }
 

@@ -55,6 +55,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- Asking Chrome which tabs it has open, so a page already open is gone
+       to rather than opened again (#273). Without this key macOS denies the
+       Apple event instead of offering the prompt. -->
+  <key>NSAppleEventsUsageDescription</key><string>Go to a page you already have open instead of opening it again.</string>
   <key>NSHumanReadableCopyright</key><string>MIT</string>
 </dict>
 </plist>

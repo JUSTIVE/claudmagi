@@ -1,5 +1,6 @@
 mod antigravity;
 mod artifact;
+mod browser;
 mod cloud;
 mod font;
 mod host;
