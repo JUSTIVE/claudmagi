@@ -258,8 +258,12 @@ fn command(key: &str, cmd: bool) -> Option<Command> {
         // one field there is belongs to the ⌘K search, which has the keys
         // to itself while it is open.
         _ if Tab::numbered(key).is_some() => Command::Tab(Tab::numbered(key)?),
-        "=" | "+" => Command::Zoom(zoom::USER_ZOOM_STEP),
-        "-" | "_" => Command::Zoom(1.0 / zoom::USER_ZOOM_STEP),
+        // All three zoom keys want ⌘, as the settings panel says (#275).
+        // A bare `1` or `2` only moves between tabs, but a bare `-` would
+        // resize the whole board and write it to disk — and the way back
+        // is ⌘0, which whoever pressed it by accident does not know.
+        "=" | "+" if cmd => Command::Zoom(zoom::USER_ZOOM_STEP),
+        "-" | "_" if cmd => Command::Zoom(1.0 / zoom::USER_ZOOM_STEP),
         "0" if cmd => Command::Zoom(0.0),
         "Escape" => Command::Back,
         _ => return None,
@@ -618,5 +622,21 @@ mod tests {
         assert_eq!(command("l", false), None, "L alone is not ⌘L");
         assert_eq!(command("0", false), None, "nor 0 ⌘0");
         assert_eq!(command("x", false), None);
+    }
+
+    /// Every zoom key wants ⌘, which is what the settings panel promises
+    /// (#275). A bare `1` only moves between tabs; a bare `-` would resize
+    /// the board and persist it, and the way back is a key nobody who hit
+    /// it by accident knows about.
+    #[test]
+    fn zoom_never_rides_on_a_bare_key() {
+        for bare in ["=", "+", "-", "_", "0"] {
+            assert_eq!(command(bare, false), None, "{bare} alone is not a zoom");
+        }
+        assert_eq!(command("=", true), Some(Command::Zoom(zoom::USER_ZOOM_STEP)), "⌘=");
+        assert_eq!(command("+", true), Some(Command::Zoom(zoom::USER_ZOOM_STEP)), "⌘+ is the same key with Shift");
+        assert_eq!(command("-", true), Some(Command::Zoom(1.0 / zoom::USER_ZOOM_STEP)), "⌘−");
+        assert_eq!(command("_", true), Some(Command::Zoom(1.0 / zoom::USER_ZOOM_STEP)), "and with Shift");
+        assert_eq!(command("0", true), Some(Command::Zoom(0.0)), "⌘0 is the way back");
     }
 }
