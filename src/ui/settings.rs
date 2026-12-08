@@ -23,6 +23,10 @@ const SWATCH_GAP: f32 = 2.0;
 /// offering it teaches the board's own user a move that does nothing.
 const KEYS_HINT: &str = "⌘+ ⌘− ⌘0 · ⌘, toggles this panel · settings persist";
 
+/// The commit this binary was built from, six digits, with a `+` when the
+/// tree had changes the commit does not (#276). From `build.rs`.
+const BUILD: &str = env!("CLAUDMAGI_COMMIT");
+
 /// Zoom ↔ slider position (0–1), linear over the allowed range.
 fn zoom_to_unit(zoom: f32) -> f32 {
     ((zoom - zoom::USER_ZOOM_MIN) / (zoom::USER_ZOOM_MAX - zoom::USER_ZOOM_MIN)).clamp(0.0, 1.0)
@@ -238,6 +242,7 @@ fn body(ui: &Ui) -> AnyElement {
         .child(put_away)
         .child(newwork)
         .child(hint(KEYS_HINT))
+        .child(hint(format!("build {BUILD}")))
         .into_element()
 }
 
@@ -252,6 +257,17 @@ mod tests {
         for z in ZOOM_PRESETS {
             assert!((unit_to_zoom(zoom_to_unit(z)) - z).abs() < 1e-5);
         }
+    }
+
+    /// The panel names a commit, not whatever `git` happened to print.
+    #[test]
+    fn build_is_six_digits_of_a_commit() {
+        if BUILD == "unknown" {
+            return;
+        }
+        let hash = BUILD.strip_suffix('+').unwrap_or(BUILD);
+        assert_eq!(hash.len(), 6, "{BUILD}");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{BUILD}");
     }
 
     #[test]
