@@ -1,7 +1,9 @@
 //! The window's size and the user's zoom.
-
-/// How far one line of a mouse wheel scrolls.
-pub const GAP: f32 = 22.0;
+//!
+//! **Zoom moves only where someone asked for it** (#274): the keys
+//! (`⌘+`, `⌘−`, `⌘0`) and the settings slider. Nothing is bound to the
+//! wheel, and that absence is a decision rather than an oversight — see
+//! the guard at the bottom of this file.
 
 /// The window a fresh board opens at.
 pub const DESIGN_W: f32 = 980.0;
@@ -24,5 +26,27 @@ impl Layout {
     pub fn new(win_w: f32, win_h: f32, user_zoom: f32) -> Self {
         let zoom = user_zoom.clamp(USER_ZOOM_MIN, USER_ZOOM_MAX);
         Self { zoom, width: win_w / zoom, height: win_h / zoom }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The window does not listen to the wheel (#274).
+    ///
+    /// ⌘ + wheel was a browser's gesture, and it fired without anyone
+    /// meaning it: macOS keeps sending momentum wheel events for about a
+    /// second after the fingers leave the trackpad, so a ⌘ pressed for ⌘K
+    /// or ⌘, lands on a scroll that is **still arriving** and the board
+    /// shrinks on its own. The board has nothing to scroll either — tiles
+    /// fold to the window instead of running off it.
+    ///
+    /// Read from the source because the binding is the bug: a handler that
+    /// is there at all is already wrong, whatever it goes on to do with the
+    /// event. The needle is split so this test does not match itself.
+    #[test]
+    fn the_window_does_not_listen_to_the_wheel() {
+        let app = include_str!("ui/app.rs");
+        let bind = concat!("on_", "wheel(");
+        assert!(!app.contains(bind), "the window binds the wheel again — zoom is for the keys and the slider (#274)");
     }
 }

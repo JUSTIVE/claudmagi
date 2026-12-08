@@ -18,6 +18,11 @@ const AGENT_PRESETS: [usize; 4] = [4, 8, 12, 16];
 const SWATCH: f32 = 26.0;
 const SWATCH_GAP: f32 = 2.0;
 
+/// The keys the panel promises. Only gestures the board actually has
+/// (#274): the wheel is not one of them any more, and a line that keeps
+/// offering it teaches the board's own user a move that does nothing.
+const KEYS_HINT: &str = "⌘+ ⌘− ⌘0 · ⌘, toggles this panel · settings persist";
+
 /// Zoom ↔ slider position (0–1), linear over the allowed range.
 fn zoom_to_unit(zoom: f32) -> f32 {
     ((zoom - zoom::USER_ZOOM_MIN) / (zoom::USER_ZOOM_MAX - zoom::USER_ZOOM_MIN)).clamp(0.0, 1.0)
@@ -232,7 +237,7 @@ fn body(ui: &Ui) -> AnyElement {
         .child(linear)
         .child(put_away)
         .child(newwork)
-        .child(hint("⌘+ ⌘− ⌘0 · ⌘+wheel zoom · ⌘, toggles this panel · settings persist"))
+        .child(hint(KEYS_HINT))
         .into_element()
 }
 

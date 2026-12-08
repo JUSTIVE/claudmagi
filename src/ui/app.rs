@@ -56,7 +56,6 @@ pub fn App() -> impl IntoElement {
         .attributes(window_attributes())
         .content(move || {
             let keys = ui.clone();
-            let wheel = ui.clone();
             let sized = ui.clone();
             let bg = ui.clone();
             view()
@@ -75,14 +74,8 @@ pub fn App() -> impl IntoElement {
                     }
                 })
                 .on_key_down(move |ev: &KeyEvent| on_key(&keys, ev))
-                .on_wheel(move |ev: &WheelEvent| {
-                    if ev.modifiers.cmd {
-                        // ⌘ + wheel zooms, like a browser.
-                        let dy = wheel_y(ev);
-                        let factor = (1.0 - dy / 300.0).clamp(0.8, 1.25);
-                        wheel.update(|b| b.zoom_by(factor));
-                    }
-                })
+                // Nothing is bound to the wheel on purpose (#274): see
+                // `zoom::the_window_does_not_listen_to_the_wheel`.
                 .child(board_view(ui.clone()))
                 .child(status_bar(ui.clone()))
                 // The titlebar strip moves the window as any Mac window's does
@@ -184,13 +177,6 @@ fn board_view(ui: Ui) -> AnyElement {
         .bottom(px(STATUS_H))
         .child(crate::ui::tiles::start_screen(ui))
         .into_element()
-}
-
-fn wheel_y(ev: &WheelEvent) -> f32 {
-    match ev.delta {
-        WheelDelta::Points(p) => f32::from(p.y),
-        WheelDelta::Lines(l) => l.y * zoom::GAP,
-    }
 }
 
 /// The board's keys (#71, #103, #163).
