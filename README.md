@@ -95,8 +95,8 @@ session sits in, so sessions sharing one can be drawn together, and a way back
 to it when a chip is clicked. That is the `host/` layer, and the hosts work
 nothing alike. Warp keeps its tabs in a database behind Full Disk Access;
 Orca puts the tab straight into the environment of everything it spawns, so it
-needs no permission at all; the desktop app leaves no mark and gets one group
-and the app itself as the way back.
+needs no permission at all; the desktop app gets one group, and a click opens
+the session through `claude://code/continue?session=<CLAUDE_CODE_HOST_SESSION_ID>`.
 
 | Layer | Module | Role |
 |-------|--------|------|
