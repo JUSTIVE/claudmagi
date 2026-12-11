@@ -29,6 +29,7 @@ pub mod cloud;
 pub mod desktop;
 pub mod herdr;
 pub mod orca;
+pub mod rex;
 pub mod warp;
 
 /// A session's place in its host: what the host calls it, and what the host
@@ -150,6 +151,9 @@ pub fn all() -> Vec<Box<dyn Host>> {
         Box::new(warp::Warp::default()),
         Box::new(orca::Orca),
         Box::new(herdr::Herdr::default()),
+        // Rex says `TERM_PROGRAM=rex` too, so it has to be asked before the
+        // desktop host files it under a plain terminal (#277).
+        Box::new(rex::Rex::default()),
         // Claims nothing from an environment; it is here so a cloud seat has
         // somewhere to be focused from (#120).
         Box::new(cloud::Cloud),
@@ -236,6 +240,11 @@ mod tests {
         ]);
         assert_eq!((herdr.host, herdr.handle.as_str()), ("herdr", "t4"));
         assert_eq!(herdr.window, None, "the window holds the tab, and is asked for it (#42)");
+
+        // Rex names itself as a terminal too, and is asked before that
+        // answer is taken (#277).
+        let rex = seat(&[("REX_BLOCK", "block:01a26316-39a5"), ("TERM_PROGRAM", "rex")]);
+        assert_eq!((rex.host, rex.handle.as_str()), ("rex", "01a26316-39a5"));
 
         // A terminal nobody wrote a host for still names itself.
         assert_eq!(seat(&[("TERM_PROGRAM", "iTerm.app")]).host, "term");

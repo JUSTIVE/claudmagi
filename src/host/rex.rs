@@ -1,0 +1,274 @@
+//! Rex: a terminal multiplexer whose server owns the blocks (#277).
+//!
+//! Rex runs every shell as a *block* on its server, and the app lays blocks
+//! out in windows — what the app shows as a tab — inside sessions. Claude
+//! Code started in a block writes the registry record it writes anywhere
+//! (#118), so a Rex session was already on the board — as `term:rex`, since
+//! `TERM_PROGRAM` is all a plain terminal leaves behind: every Rex session in
+//! one lump, and a click that could only open the app.
+//!
+//! What Rex leaves in the environment is `REX_BLOCK` — `block:<uuid>`, the
+//! block's full id, which the `rex` CLI takes anywhere it takes a target. The
+//! window belongs to the layout rather than to the block, so it is asked for
+//! the way Herdr's tab is (#189): over the server's own socket, one
+//! `rex block ls` per Rex session, milliseconds and nothing to grant.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+use super::{Host, Outcome, Seat, run_with_timeout};
+
+/// What Rex calls the block a program runs in. `REX_SERVER` is beside it, but
+/// it names the server, not this block.
+const BLOCK: &str = "REX_BLOCK";
+
+/// How long one answer about windows is kept.
+const WINDOWS_TTL: Duration = Duration::from_secs(3);
+/// How soon to ask again after a miss (#59): a server that was busy for a
+/// moment must not pass for "no windows" for a whole TTL.
+const WINDOWS_RETRY: Duration = Duration::from_millis(400);
+/// A local socket answers in milliseconds; this is only here so a wedged
+/// server cannot hold up a snapshot.
+const ASK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub struct Rex {
+    windows: Mutex<Option<Windows>>,
+}
+
+struct Windows {
+    map: HashMap<String, String>,
+    fetched: Instant,
+    /// Whether this came from an answer that actually listed blocks.
+    good: bool,
+}
+
+impl Host for Rex {
+    fn id(&self) -> &'static str {
+        "rex"
+    }
+
+    fn seat(&self, env: &HashMap<String, String>) -> Option<Seat> {
+        let block = env.get(BLOCK).map(|s| bare(s)).filter(|s| !s.is_empty())?;
+        Some(Seat {
+            host: "rex",
+            handle: block.to_string(),
+            // The layout knows which window this block is in; the block does
+            // not. `windows` goes and asks.
+            window: None,
+            focus_url: None,
+        })
+    }
+
+    fn windows(&self, handles: &[&str]) -> HashMap<String, String> {
+        if handles.is_empty() {
+            return HashMap::new();
+        }
+        let windows = self.windows();
+        handles.iter().filter_map(|h| windows.get(*h).map(|w| ((*h).to_string(), w.clone()))).collect()
+    }
+
+    // `gone` (#186) stays the default silence, as Herdr's does: a block owns
+    // its shell, so a session that is still running still has a block.
+
+    fn focus(&self, seat: &Seat) -> Result<Outcome> {
+        if !seat.handle.is_empty() && self.show(&seat.handle) {
+            // The server picks the block; macOS still has to be told to bring
+            // the app to the front.
+            let _ = Command::new("open").args(["-a", "Rex"]).status();
+            return Ok(Outcome::Focused(format!("rex block {}", seat.handle)));
+        }
+        Command::new("open").args(["-a", "Rex"]).status().context("activating Rex")?;
+        Ok(Outcome::ActivatedApp("Rex".into()))
+    }
+}
+
+impl Rex {
+    /// Cached block → window map; empty when there is no server to ask.
+    fn windows(&self) -> HashMap<String, String> {
+        let mut guard = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = match guard.as_ref() {
+            Some(w) if w.good => WINDOWS_TTL,
+            _ => WINDOWS_RETRY,
+        };
+        if guard.as_ref().is_none_or(|w| w.fetched.elapsed() > ttl) {
+            match ask_windows() {
+                Some(map) if !map.is_empty() => {
+                    *guard = Some(Windows { map, fetched: Instant::now(), good: true })
+                }
+                // A server that is down or busy is not the same as one with no
+                // blocks in it: keep the last good answer (#59).
+                _ => match guard.as_mut() {
+                    Some(w) => w.fetched = Instant::now(),
+                    None => *guard = Some(Windows { map: HashMap::new(), fetched: Instant::now(), good: false }),
+                },
+            }
+        }
+        guard.as_ref().map(|w| w.map.clone()).unwrap_or_default()
+    }
+
+    /// Asks the server to focus this block. False when there is no `rex`, no
+    /// server, or the block is not there.
+    fn show(&self, block: &str) -> bool {
+        let Some(mut cmd) = rex() else { return false };
+        cmd.args(["block", "focus", &format!("block:{block}")]);
+        run_with_timeout(cmd, ASK_TIMEOUT).is_some()
+    }
+}
+
+/// `rex` with the one flag every call here needs: the board looks at a
+/// server, it never starts one.
+fn rex() -> Option<Command> {
+    let mut cmd = Command::new(bin()?);
+    cmd.arg("--autostart=false");
+    Some(cmd)
+}
+
+/// Every Rex session's blocks, as a block → window map. `None` when there is
+/// nothing to ask or the ask failed, which is not the same as no blocks.
+///
+/// `block ls --json` will not take `--all`, so it is one call per session;
+/// a person has a handful, and each is a local socket round trip.
+fn ask_windows() -> Option<HashMap<String, String>> {
+    let mut cmd = rex()?;
+    cmd.args(["ls", "--json"]);
+    let sessions = parse_sessions(&run_with_timeout(cmd, ASK_TIMEOUT)?);
+    let mut out = HashMap::new();
+    for session in sessions {
+        let Some(mut cmd) = rex() else { break };
+        cmd.args(["block", "ls", "-s", &session, "--json", "--short=false"]);
+        if let Some(text) = run_with_timeout(cmd, ASK_TIMEOUT) {
+            out.extend(parse_blocks(&text));
+        }
+    }
+    Some(out)
+}
+
+/// Where the `rex` command lives. The app keeps it inside its own support
+/// folder and puts nothing on the PATH an app bundle is launched with (a
+/// shell in a block gets `REX_BIN_DIR`; the board does not), so the path is
+/// worked out rather than looked up.
+fn bin() -> Option<PathBuf> {
+    let mut tries = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        tries.push(home.join(
+            "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+        ));
+    }
+    tries.push(PathBuf::from("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"));
+    tries.push(PathBuf::from("/opt/homebrew/bin/rex"));
+    tries.push(PathBuf::from("/usr/local/bin/rex"));
+    tries.into_iter().find(|p| p.is_file())
+}
+
+/// `rex ls --json`, as session ids.
+fn parse_sessions(text: &str) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    doc.get("sessions")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("session_id").and_then(|i| i.as_str()).map(str::to_string))
+        .collect()
+}
+
+/// `rex block ls --json`, as `block → window`.
+///
+/// A block the app has not placed in a window (`window_id` missing) keeps a
+/// group of its own rather than joining one it is not in.
+fn parse_blocks(text: &str) -> HashMap<String, String> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else { return HashMap::new() };
+    doc.get("blocks")
+        .and_then(|b| b.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let block = b.get("block_id")?.as_str()?;
+            let window = b.get("window_id")?.as_str()?;
+            Some((bare(block).to_string(), short_window(window)))
+        })
+        .collect()
+}
+
+/// A block id without its `block:` kind, which is how a seat holds it: the
+/// group key is `host:handle` split at the first colon, so a handle that
+/// carried its own would read as a pane called `block`.
+fn bare(id: &str) -> &str {
+    id.strip_prefix("block:").unwrap_or(id)
+}
+
+/// The tail of a window id, which is what Rex itself names a window by
+/// ("Window dc62adf2"). Not the head: the ids are UUIDv7, whose head is the
+/// clock, so two windows opened a minute apart share their first eight
+/// digits.
+fn short_window(id: &str) -> String {
+    let body = id.strip_prefix("window:").unwrap_or(id);
+    let hex: Vec<char> = body.chars().filter(|c| *c != '-').collect();
+    hex[hex.len().saturating_sub(8)..].iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Rex's own mark in the environment is the block id; `TERM_PROGRAM=rex`
+    /// alone is what used to lump every Rex session into `term:rex` (#277).
+    #[test]
+    fn a_rex_session_is_claimed_by_its_block() {
+        let host = Rex::default();
+        let seat = host
+            .seat(&env(&[
+                ("REX_BLOCK", "block:01a26316-39a5-76ed-a623-2482469cba3e"),
+                ("REX_SERVER", "unix:///Users/x/Library/Application%20Support/rex/server.sock"),
+                ("TERM_PROGRAM", "rex"),
+            ]))
+            .expect("Rex claims it");
+        assert_eq!((seat.host, seat.handle.as_str()), ("rex", "01a26316-39a5-76ed-a623-2482469cba3e"));
+        assert_eq!(seat.window, None, "the window belongs to the layout, and is asked for");
+
+        assert!(host.seat(&env(&[("TERM_PROGRAM", "rex")])).is_none(), "TERM_PROGRAM alone is not a seat");
+        assert!(host.seat(&env(&[("REX_BLOCK", "")])).is_none(), "an empty block seats nobody");
+        assert!(host.seat(&env(&[("REX_BLOCK", "block:")])).is_none(), "nor does a bare kind");
+    }
+
+    /// One answer per session seats every block in it, blocks sharing a
+    /// window share a key, and two windows opened close together do not
+    /// (UUIDv7 heads are the clock).
+    #[test]
+    fn the_server_says_which_window_each_block_is_in() {
+        let sessions = parse_sessions(
+            r#"{"sessions":[{"session_id":"session:01a26315-799e-750c-8dec-50f89a3b7258","label":"Onboarding"}]}"#,
+        );
+        assert_eq!(sessions, vec!["session:01a26315-799e-750c-8dec-50f89a3b7258".to_string()]);
+
+        let map = parse_blocks(
+            r#"{"blocks":[
+              {"block_id":"block:a","window_id":"window:01a26315-799e-77d3-b5ed-e72ddc62adf2","placement":"placed"},
+              {"block_id":"block:b","window_id":"window:01a26315-799e-77d3-b5ed-e72ddc62adf2","placement":"placed"},
+              {"block_id":"block:c","window_id":"window:01a26315-7a00-7000-8000-000011112222","placement":"placed"},
+              {"block_id":"block:d","placement":"parked"}
+            ]}"#,
+        );
+        assert_eq!(map.get("a").map(String::as_str), Some("dc62adf2"), "the name Rex gives the window");
+        assert_eq!(map.get("a"), map.get("b"));
+        assert_ne!(map.get("a"), map.get("c"), "same clock head, different windows");
+        assert_eq!(map.get("d"), None, "a block in no window joins no window");
+
+        let seated = Seat { host: "rex", handle: "a".into(), window: map.get("a").cloned(), focus_url: None };
+        assert_eq!(super::super::group_key(&seated), "rex-tab:dc62adf2");
+        let unplaced = Seat { host: "rex", handle: "01a26316-39a5".into(), window: None, focus_url: None };
+        assert_eq!(super::super::group_key(&unplaced), "rex:01a26316-39a5", "no `block:` to split on");
+
+        assert!(parse_blocks("not json").is_empty());
+        assert!(parse_sessions("not json").is_empty());
+    }
+}
