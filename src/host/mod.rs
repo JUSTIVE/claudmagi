@@ -135,10 +135,11 @@ pub(super) fn run_with_timeout(mut cmd: std::process::Command, timeout: Duration
 /// The hosts a board can name, with the word the test panel labels each by
 /// (#124). A plain terminal is not here: it has a seat but nothing to show
 /// for it, which is the honest answer rather than a fifth mark.
-pub const NAMED: [(&str, &str); 6] = [
+pub const NAMED: [(&str, &str); 7] = [
     ("warp", "WARP"),
     ("orca", "ORCA"),
     ("herdr", "HERDR"),
+    ("rex", "REX"),
     ("desktop", "APP"),
     ("cloud", "CLOUD"),
     ("antigravity", "AGY"),
@@ -295,6 +296,7 @@ mod tests {
             assert!(Mark::host(host).is_some(), "{label} is named but has no mark");
         }
         assert_eq!(Mark::host("herdr"), Some(Mark::Herdr));
+        assert_eq!(Mark::host("rex"), Some(Mark::Rex));
         assert_eq!(Mark::host("term"), None, "a plain terminal has a seat and nothing to show for it");
     }
 

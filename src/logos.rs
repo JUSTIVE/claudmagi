@@ -18,6 +18,7 @@ const CLAUDE: &[u8] = include_bytes!("../assets/logos/claude.svg");
 const WARP: &[u8] = include_bytes!("../assets/logos/warp.svg");
 const ORCA: &[u8] = include_bytes!("../assets/logos/orca.svg");
 const HERDR: &[u8] = include_bytes!("../assets/logos/herdr.svg");
+const REX: &[u8] = include_bytes!("../assets/logos/rex.svg");
 const ANTHROPIC: &[u8] = include_bytes!("../assets/logos/anthropic.svg");
 const CLOUD: &[u8] = include_bytes!("../assets/logos/cloud.svg");
 const ANTIGRAVITY: &[u8] = include_bytes!("../assets/logos/antigravity.svg");
@@ -38,6 +39,8 @@ pub enum Mark {
     Orca,
     /// Herdr, whose terminals outlive the window they are shown in (#189).
     Herdr,
+    /// Rex, whose server owns the blocks the app lays out (#277, #278).
+    Rex,
     /// The Claude desktop app. Anthropic's own mark rather than Claude's,
     /// because Claude's is already in the slot next door and two of them
     /// side by side read as a mistake.
@@ -55,13 +58,14 @@ pub enum Mark {
 impl Mark {
     /// Every mark, for the tests that check the files themselves.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Mark; 10] = [
+    pub const ALL: [Mark; 11] = [
         Mark::Claude,
         Mark::GitHub,
         Mark::Linear,
         Mark::Warp,
         Mark::Orca,
         Mark::Herdr,
+        Mark::Rex,
         Mark::ClaudeApp,
         Mark::Cloud,
         Mark::Antigravity,
@@ -75,6 +79,7 @@ impl Mark {
             "warp" => Some(Mark::Warp),
             "orca" => Some(Mark::Orca),
             "herdr" => Some(Mark::Herdr),
+            "rex" => Some(Mark::Rex),
             "desktop" => Some(Mark::ClaudeApp),
             "cloud" => Some(Mark::Cloud),
             "antigravity" => Some(Mark::Antigravity),
@@ -90,6 +95,7 @@ impl Mark {
             Mark::Warp => WARP,
             Mark::Orca => ORCA,
             Mark::Herdr => HERDR,
+            Mark::Rex => REX,
             Mark::ClaudeApp => ANTHROPIC,
             Mark::Cloud => CLOUD,
             Mark::Antigravity => ANTIGRAVITY,
