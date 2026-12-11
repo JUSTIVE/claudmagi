@@ -78,10 +78,18 @@ impl Host for Rex {
 
     fn focus(&self, seat: &Seat) -> Result<Outcome> {
         if !seat.handle.is_empty() && self.show(&seat.handle) {
-            // The server picks the block; macOS still has to be told to bring
-            // the app to the front.
+            // The server now has the block focused and its window active, but
+            // the app keeps its own tab and does not follow: only an action
+            // sent to the app moves it, and the app takes actions only with
+            // Remote Control on (#279). macOS still has to be told to bring
+            // the app to the front either way.
+            let switched = select_tab(&seat.handle);
             let _ = Command::new("open").args(["-a", "Rex"]).status();
-            return Ok(Outcome::Focused(format!("rex block {}", seat.handle)));
+            return Ok(Outcome::Focused(if switched {
+                format!("rex block {}", seat.handle)
+            } else {
+                format!("rex block {}, tab not switched: turn on Remote Control in Rex Settings › General", seat.handle)
+            }));
         }
         Command::new("open").args(["-a", "Rex"]).status().context("activating Rex")?;
         Ok(Outcome::ActivatedApp("Rex".into()))
@@ -119,6 +127,60 @@ impl Rex {
         cmd.args(["block", "focus", &format!("block:{block}")]);
         run_with_timeout(cmd, ASK_TIMEOUT).is_some()
     }
+}
+
+/// Tells the app that laid this block out to show the block's tab, with its
+/// `session.select` action. False when the block, its session or its app
+/// cannot be found, or the app refuses (Remote Control off).
+fn select_tab(block: &str) -> bool {
+    let Some(mut cmd) = rex() else { return false };
+    cmd.args(["block", "inspect", &format!("block:{block}"), "--json"]);
+    let Some(place) = run_with_timeout(cmd, ASK_TIMEOUT).and_then(|t| parse_place(&t)) else { return false };
+    let client = match place.owner {
+        Some(owner) => owner,
+        None => {
+            let Some(mut cmd) = rex() else { return false };
+            cmd.args(["client", "ls", "--json"]);
+            let Some(app) = run_with_timeout(cmd, ASK_TIMEOUT).and_then(|t| app_for(&t, &place.session)) else {
+                return false;
+            };
+            app
+        }
+    };
+    let Some(mut cmd) = rex() else { return false };
+    cmd.args(["-C", &client, "do", "session.select"]);
+    cmd.arg(format!("session_id={}", place.session));
+    cmd.arg(format!("window_id={}", place.window));
+    run_with_timeout(cmd, ASK_TIMEOUT).is_some()
+}
+
+/// Where a block sits, from `rex block inspect --json`.
+#[derive(Debug, PartialEq)]
+struct Place {
+    session: String,
+    window: String,
+    /// The client that placed it: the app whose tab it is.
+    owner: Option<String>,
+}
+
+fn parse_place(text: &str) -> Option<Place> {
+    let doc = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let block = doc.get("block")?;
+    Some(Place {
+        session: doc.get("session_id")?.as_str()?.to_string(),
+        window: block.get("window_id")?.as_str()?.to_string(),
+        owner: block.get("owner").and_then(|o| o.as_str()).map(str::to_string),
+    })
+}
+
+/// From `rex client ls --json`, an app that has this session open.
+fn app_for(text: &str, session: &str) -> Option<String> {
+    let doc = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    doc.get("clients")?.as_array()?.iter().find_map(|c| {
+        let app = c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app");
+        let has = c.get("session_ids")?.as_array()?.iter().any(|s| s.as_str() == Some(session));
+        (app && has).then(|| c.get("client_id")?.as_str().map(str::to_string)).flatten()
+    })
 }
 
 /// `rex` with the one flag every call here needs: the board looks at a
@@ -270,5 +332,28 @@ mod tests {
 
         assert!(parse_blocks("not json").is_empty());
         assert!(parse_sessions("not json").is_empty());
+    }
+
+    /// The app keeps its own tab, so a click has to name the block's session,
+    /// window and app to the app (#279).
+    #[test]
+    fn a_block_says_which_tab_to_show_and_in_which_app() {
+        let place = parse_place(
+            r#"{"session_id":"session:s1","block":{"block_id":"block:a","window_id":"window:w1","owner":"client:app"},"api":{}}"#,
+        )
+        .expect("a placed block");
+        assert_eq!(
+            place,
+            Place { session: "session:s1".into(), window: "window:w1".into(), owner: Some("client:app".into()) }
+        );
+        assert_eq!(parse_place(r#"{"session_id":"session:s1","block":{"block_id":"block:d"}}"#), None, "parked");
+
+        let clients = r#"{"clients":[
+          {"client_id":"client:cli","info":{"kind":"cli"},"session_ids":["session:s1"]},
+          {"client_id":"client:other","info":{"kind":"app"},"session_ids":["session:s2"]},
+          {"client_id":"client:app","info":{"kind":"app"},"session_ids":["session:s1"]}
+        ]}"#;
+        assert_eq!(app_for(clients, "session:s1").as_deref(), Some("client:app"), "an app, with that session");
+        assert_eq!(app_for(clients, "session:s3"), None);
     }
 }
