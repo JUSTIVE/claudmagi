@@ -18,7 +18,7 @@ use crate::theme;
 use crate::ui::metro::BODY;
 use crate::ui::palette::Move;
 use crate::ui::panel::{self, Which};
-use crate::ui::state::{Board, Mode, STATUS_H, Tab, Ui};
+use crate::ui::state::{Board, DetachQuietly, Mode, STATUS_H, Tab, Ui};
 use crate::inbox;
 use crate::todo;
 use crate::usage;
@@ -49,12 +49,20 @@ pub fn App() -> impl IntoElement {
     probe_linear_key(ui.clone());
     run_clock(ui.clone());
     dock_menu(ui.clone());
+    if let Some(plan) = crate::shot::plan() {
+        stage_shot(&ui, plan);
+    }
 
     let (win_w, win_h) = initial_window_size();
-    window()
+    let mut main = window()
         .id("main")
         .title("claudmagi")
-        .default_size(size(px(win_w), px(win_h)))
+        .default_size(size(px(win_w), px(win_h)));
+    if crate::shot::plan().is_some() {
+        let (x, y) = crate::shot::OFF_SCREEN;
+        main = main.default_position(nsh_core::desktop::WindowPosition::At(point(px(x), px(y))));
+    }
+    main
         .attributes(window_attributes())
         .content(move || {
             let keys = ui.clone();
@@ -88,6 +96,31 @@ pub fn App() -> impl IntoElement {
                 .child(panel::flyouts(ui.clone()))
                 .child(crate::ui::tiles::menu(ui.clone()))
         })
+}
+
+/// Sets the board up as `--shot` asks (#283) — sandbox, theme (not saved),
+/// panel — and draws it once it has had time to settle.
+fn stage_shot(ui: &Ui, plan: &crate::shot::Plan) {
+    ui.update(|b| {
+        if let Some(n) = plan.sandbox {
+            b.set_mode(Mode::Sandbox);
+            b.sandbox.clear();
+            b.sandbox.fill(n);
+        }
+        if let Some(t) = plan.theme {
+            b.settings.theme = t;
+            crate::ui::metro::sync(&b.settings);
+        }
+        if let Some(which) = plan.panel {
+            panel::toggle(b, which);
+        }
+    });
+    let (path, wait) = (plan.path.clone(), plan.wait);
+    spawn(async move {
+        timer(wait).await;
+        crate::shot::take(path);
+    })
+    .detach_quietly();
 }
 
 /// One live session as the Dock menu lists it: its id (what a choice jumps

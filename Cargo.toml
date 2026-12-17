@@ -19,6 +19,14 @@ anyhow = "1"
 dirs = "6"
 log = "0.4"
 env_logger = "0.11"
+# `--shot` (#283): the board's layer tree drawn in process into a PNG. The
+# same versions nsh-platform-macos already builds.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSDictionary", "NSData"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWindow", "NSView", "NSResponder", "NSGraphicsContext", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "objc2-core-graphics", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", features = ["CGContext"] }
+dispatch2 = "0.3"
 
 [dev-dependencies]
 # The marks are checked against the SVG parser the platform draws them with

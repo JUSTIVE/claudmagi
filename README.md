@@ -139,6 +139,8 @@ Orca app to be running; with Orca closed it falls back to showing just
 the key. Clicking a pull request opens it in the browser; an issue opens in the desktop app through `linear://`, falling back to the web.
 `claudmagi --prs` prints what resolved.
 
+`claudmagi --shot out.png [--sandbox N] [--panel settings|list|dev|inbox|search] [--theme white|orange|dark] [--wait MS]` draws the board off screen into a PNG and quits (#283): the window opens outside every display and its layer tree is drawn in process, so it needs no Screen Recording permission and works on a locked screen. `--theme` is not saved. It shows the board at rest — no motion, no 3D transforms.
+
 Phase rules: `waitingFor` present → needs input · `status == busy` → working ·
 otherwise idle (`tempo`/`state == blocked` also counts as needs input). Warp
 jumps use `WARP_FOCUS_URL=warp://session/<uuid>` read from the Claude process

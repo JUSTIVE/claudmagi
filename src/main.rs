@@ -13,6 +13,7 @@ mod newwork;
 mod pr;
 mod ink;
 mod settings;
+mod shot;
 mod sources;
 mod theme;
 mod ticket;
@@ -182,6 +183,16 @@ fn main() -> ExitCode {
             );
         }
         return ExitCode::SUCCESS;
+    }
+
+    // The board drawn off screen into a PNG (#283).
+    match shot::parse(&args) {
+        Ok(Some(plan)) => shot::set(plan),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     }
 
     // CLAUDMAGI_WINDOW=WxH opens at a given size (memory / layout checks).
