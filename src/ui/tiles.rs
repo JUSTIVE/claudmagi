@@ -927,9 +927,6 @@ fn nothing_here(b: &Board) -> &'static str {
     }
 }
 
-/// How far the start screen fades at an edge with more groups beyond it.
-const SCREEN_FADE: f32 = 40.;
-
 /// The tiles view: a page header and the start screen under it, scrolling
 /// in the space above the status bar.
 pub fn start_screen(ui: Ui) -> AnyElement {
@@ -946,9 +943,8 @@ pub fn start_screen(ui: Ui) -> AnyElement {
     let bg = ui.clone();
     scroll()
         .flex_1()
-        // More groups below the fold fade into the status bar instead of
-        // being cut at it (nsh 0.10 `fading_edge_length`).
-        .fading_edge_length(|| nsh_core::FadingEdge::both(Points(SCREEN_FADE)))
+        // No fading edge here (#282): the bottom row fading into the status
+        // bar read as the bar itself turning into a gradient.
         .bg(move || bg.read(|b| theme::hsla(b.palette().bg)))
         // A press on the bare screen moves the window, as on gpui (#166);
         // the tiles keep their own presses.
