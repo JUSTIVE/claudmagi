@@ -129,24 +129,22 @@ impl Rex {
     }
 }
 
-/// Tells the app that laid this block out to show the block's tab, with its
-/// `session.select` action. False when the block, its session or its app
+/// Tells the Rex app on this Mac to show the block's tab, with its
+/// `session.select` action. False when the block, its session or an app
 /// cannot be found, or the app refuses (Remote Control off).
+///
+/// Not simply the block's owner: one server can have apps on other machines
+/// (a Mac mini over Tailscale), and a block opened there is owned there. Told
+/// to the owner, the action switches that machine's tab and says it worked,
+/// while the Rex this Mac brings to the front stays where it was (#284).
 fn select_tab(block: &str) -> bool {
     let Some(mut cmd) = rex() else { return false };
     cmd.args(["block", "inspect", &format!("block:{block}"), "--json"]);
     let Some(place) = run_with_timeout(cmd, ASK_TIMEOUT).and_then(|t| parse_place(&t)) else { return false };
-    let client = match place.owner {
-        Some(owner) => owner,
-        None => {
-            let Some(mut cmd) = rex() else { return false };
-            cmd.args(["client", "ls", "--json"]);
-            let Some(app) = run_with_timeout(cmd, ASK_TIMEOUT).and_then(|t| app_for(&t, &place.session)) else {
-                return false;
-            };
-            app
-        }
-    };
+    let Some(mut cmd) = rex() else { return false };
+    cmd.args(["client", "ls", "--json"]);
+    let listed = run_with_timeout(cmd, ASK_TIMEOUT);
+    let Some(client) = listed.and_then(|t| app_for(&t, &place)).or(place.owner.clone()) else { return false };
     let Some(mut cmd) = rex() else { return false };
     cmd.args(["-C", &client, "do", "session.select"]);
     cmd.arg(format!("session_id={}", place.session));
@@ -173,14 +171,35 @@ fn parse_place(text: &str) -> Option<Place> {
     })
 }
 
-/// From `rex client ls --json`, an app that has this session open.
-fn app_for(text: &str, session: &str) -> Option<String> {
+/// From `rex client ls --json`, the app to tell: one on this Mac (it came in
+/// over the unix socket, not Tailscale) with the block's session open, the
+/// owner first if it is one of them; else any app with the session.
+fn app_for(text: &str, place: &Place) -> Option<String> {
     let doc = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    doc.get("clients")?.as_array()?.iter().find_map(|c| {
-        let app = c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app");
-        let has = c.get("session_ids")?.as_array()?.iter().any(|s| s.as_str() == Some(session));
-        (app && has).then(|| c.get("client_id")?.as_str().map(str::to_string)).flatten()
-    })
+    let apps: Vec<(&str, bool)> = doc
+        .get("clients")?
+        .as_array()?
+        .iter()
+        .filter(|c| c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app"))
+        .filter(|c| c.get("connection_state").and_then(|s| s.as_str()).is_none_or(|s| s == "connected"))
+        .filter(|c| {
+            c.get("session_ids")
+                .and_then(|s| s.as_array())
+                .is_some_and(|s| s.iter().any(|s| s.as_str() == Some(place.session.as_str())))
+        })
+        .filter_map(|c| {
+            let local = c.pointer("/principal/transport").and_then(|t| t.as_str()) == Some("unix");
+            Some((c.get("client_id")?.as_str()?, local))
+        })
+        .collect();
+    let owned = |id: &str| place.owner.as_deref() == Some(id);
+    let pick = apps
+        .iter()
+        .find(|(id, local)| *local && owned(id))
+        .or_else(|| apps.iter().find(|(_, local)| *local))
+        .or_else(|| apps.iter().find(|(id, _)| owned(id)))
+        .or_else(|| apps.first());
+    pick.map(|(id, _)| id.to_string())
 }
 
 /// `rex` with the one flag every call here needs: the board looks at a
@@ -353,7 +372,40 @@ mod tests {
           {"client_id":"client:other","info":{"kind":"app"},"session_ids":["session:s2"]},
           {"client_id":"client:app","info":{"kind":"app"},"session_ids":["session:s1"]}
         ]}"#;
-        assert_eq!(app_for(clients, "session:s1").as_deref(), Some("client:app"), "an app, with that session");
-        assert_eq!(app_for(clients, "session:s3"), None);
+        let at = |session: &str, owner: Option<&str>| Place {
+            session: session.into(),
+            window: "window:w1".into(),
+            owner: owner.map(str::to_string),
+        };
+        assert_eq!(app_for(clients, &at("session:s1", None)).as_deref(), Some("client:app"), "an app, with that session");
+        assert_eq!(app_for(clients, &at("session:s3", None)), None);
+    }
+
+    /// One server, two Macs: a block opened on the Mac mini is owned by the
+    /// app there, and telling that app switches the Mac mini's tab, not the
+    /// one in front of the person clicking (#284).
+    #[test]
+    fn the_tab_switched_is_the_one_on_this_mac() {
+        let clients = r#"{"clients":[
+          {"client_id":"client:mini","info":{"kind":"app"},"principal":{"transport":"tailscale"},
+           "connection_state":"connected","session_ids":["session:s1"]},
+          {"client_id":"client:gone","info":{"kind":"app"},"principal":{"transport":"unix"},
+           "connection_state":"lost","session_ids":["session:s1"]},
+          {"client_id":"client:here","info":{"kind":"app"},"principal":{"transport":"unix"},
+           "connection_state":"connected","session_ids":["session:s1"]}
+        ]}"#;
+        let at = |owner: Option<&str>| Place {
+            session: "session:s1".into(),
+            window: "window:w1".into(),
+            owner: owner.map(str::to_string),
+        };
+        assert_eq!(app_for(clients, &at(Some("client:mini"))).as_deref(), Some("client:here"), "owned there, shown here");
+        assert_eq!(app_for(clients, &at(None)).as_deref(), Some("client:here"), "no owner: still this Mac, not the first listed");
+        assert_eq!(app_for(clients, &at(Some("client:here"))).as_deref(), Some("client:here"));
+
+        let only_mini = r#"{"clients":[
+          {"client_id":"client:mini","info":{"kind":"app"},"principal":{"transport":"tailscale"},"session_ids":["session:s1"]}
+        ]}"#;
+        assert_eq!(app_for(only_mini, &at(None)).as_deref(), Some("client:mini"), "no app here: the one there beats none");
     }
 }
