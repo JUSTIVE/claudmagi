@@ -2,7 +2,7 @@
 //! accent, UI size and how many subagent tiles a session shows.
 
 use nsh_core::prelude::*;
-use nsh_metro::{Accent, label, palette, radio_button, slider, text_box};
+use nsh_metro::{Accent, Mode, Theme, label, palette, radio_button, slider, text_box};
 
 use crate::settings::{AGENTS_MAX, AGENTS_MIN, BoardTheme};
 use crate::ui::metro;
@@ -112,6 +112,27 @@ fn body(ui: &Ui) -> AnyElement {
                 .on_press(move || set.update(|b| set_accent(b, a))),
         );
     }
+    // Under the twenty, the one macOS's settings chose: a strip the grid's
+    // width, painted in that accent now (in the shade for the ground), so
+    // changing it in System Settings repaints the strip and, when it is
+    // the chosen one, everything in the accent.
+    let system = {
+        let (on, set) = (ui.memo(|b| metro::accent_of(&b.settings.accent) == Accent::System), ui.clone());
+        let shade = || Accent::System.shade(global::<Theme>().get().mode == Mode::Dark);
+        view()
+            .mt(px(SWATCH_GAP))
+            .w(px(10.0 * SWATCH + 9.0 * SWATCH_GAP))
+            .h(px(SWATCH))
+            .px(px(8.))
+            .justify_center()
+            .bg(shade)
+            .cursor_pointer()
+            .border(px(2.))
+            .border_color(move || if on.get() { palette().foreground } else { Hsla::transparent_black() })
+            .hover(|s| s.opacity(0.8))
+            .on_press(move || set.update(|b| set_accent(b, Accent::System)))
+            .child(label("system").text_size(px(metro::SMALL)).text_color(Accent::System.ink()))
+    };
     let current = {
         let name = ui.memo(|b| metro::accent_of(&b.settings.accent).name());
         move || SharedString::from(name.get())
@@ -233,7 +254,7 @@ fn body(ui: &Ui) -> AnyElement {
         .child(section("background").child(themes))
         .child(
             section("accent")
-                .child(swatches)
+                .child(view().child(swatches).child(system))
                 .child(label(current).text_size(px(metro::BODY)).text_color(move || palette().accent)),
         )
         .child(section("ui size").child(zoom_slider).child(presets))

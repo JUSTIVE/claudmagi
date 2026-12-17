@@ -1332,7 +1332,7 @@ dependencies = [
 [[package]]
 name = "nsh-metro"
 version = "0.1.0"
-source = "git+https://github.com/JUSTIVE/nsh-metro?rev=0e181274d06299ae5ac6c1496a0037e03314c4c8#0e181274d06299ae5ac6c1496a0037e03314c4c8"
+source = "git+https://github.com/JUSTIVE/nsh-metro?rev=a451bd29ce5e568bcca8ac754157b233dd8a32e1#a451bd29ce5e568bcca8ac754157b233dd8a32e1"
 dependencies = [
  "nsh-core",
 ]

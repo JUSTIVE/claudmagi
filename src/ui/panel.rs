@@ -183,6 +183,8 @@ const IN_MS: f32 = 550.;
 const OUT_MS: f32 = 250.;
 /// The header band over a panel's body.
 const HEADER: f32 = 80.;
+/// How far a panel's body fades at an end with more of it beyond.
+const PANEL_FADE: f32 = 24.;
 
 /// A panel's own chrome: full height down the right edge, sliding in from it
 /// and out again, a press outside closing it.
@@ -288,7 +290,15 @@ fn sheet(
                     // them and the sheet does not dismiss itself.
                     .on_press(|| {})
                     .child(header)
-                    .child(scroll().flex_1().child(view().px(px(24.)).py(px(20.)).gap(px(18.)).child(body()))),
+                    // A long panel fades out where more of it lies beyond
+                    // its ends (nsh 0.10 `fading_edge_length`), so a cut
+                    // line reads as "keeps going" and not as the end.
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .fading_edge_length(|| nsh_core::FadingEdge::both(Points(PANEL_FADE)))
+                            .child(view().px(px(24.)).py(px(20.)).gap(px(18.)).child(body())),
+                    ),
             )
             .into_element()
     };

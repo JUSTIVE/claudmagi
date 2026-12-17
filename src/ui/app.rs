@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::ImageSrc;
-use nsh_core::element::desktop::{quit, set_quit_mode, window};
+use nsh_core::element::desktop::{MenuItem, quit, set_dock_menu, set_quit_mode, window};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_metro::{label, palette as metro_palette};
 
+use crate::model::Phase;
 use crate::settings::BoardTheme;
 use crate::zoom;
 use crate::theme;
@@ -47,6 +48,7 @@ pub fn App() -> impl IntoElement {
     poll_todo(ui.clone());
     probe_linear_key(ui.clone());
     run_clock(ui.clone());
+    dock_menu(ui.clone());
 
     let (win_w, win_h) = initial_window_size();
     window()
@@ -86,6 +88,61 @@ pub fn App() -> impl IntoElement {
                 .child(panel::flyouts(ui.clone()))
                 .child(crate::ui::tiles::menu(ui.clone()))
         })
+}
+
+/// One live session as the Dock menu lists it: its id (what a choice jumps
+/// to), its name and its phase.
+#[derive(Clone, Debug, PartialEq)]
+struct DockLine {
+    id: String,
+    label: String,
+    phase: Phase,
+}
+
+/// The Dock menu's sessions, in the order they want you: the ones asking
+/// something first, then the ones working, then the idle — each group in
+/// the board's own order.
+fn dock_lines(b: &Board) -> Vec<DockLine> {
+    let rank = |p: Phase| match p {
+        Phase::NeedsUser => 0,
+        Phase::Working => 1,
+        Phase::Idle => 2,
+    };
+    let mut lines: Vec<DockLine> = b
+        .model
+        .live()
+        .map(|c| DockLine { id: c.info.session_id.clone(), label: c.info.label(), phase: c.info.phase() })
+        .collect();
+    lines.sort_by_key(|l| rank(l.phase));
+    lines
+}
+
+/// The Dock icon's menu (nsh 0.10 `set_dock_menu`): the live sessions,
+/// those waiting on you first and marked as the board marks them, each a
+/// jump to its terminal as a press on its tile is. A right-click on the
+/// Dock reaches a session without bringing the board forward first. It
+/// follows a memo, so it is set again only when the list changes, not on
+/// every poll.
+fn dock_menu(ui: Ui) {
+    let lines = ui.memo(dock_lines);
+    effect(move || {
+        let lines = lines.get();
+        if lines.is_empty() {
+            set_dock_menu(None);
+            return;
+        }
+        let items = lines
+            .into_iter()
+            .map(|l| {
+                let to = ui.clone();
+                let mark = if l.phase == Phase::NeedsUser { "! " } else { "" };
+                MenuItem::new(format!("{mark}{}", l.label))
+                    .subtitle(l.phase.label())
+                    .on_select(move || to.activate_session(&l.id))
+            })
+            .collect::<Vec<_>>();
+        set_dock_menu(items);
+    });
 }
 
 /// What fills a switched-on control in the chrome, and what reads on it.
@@ -638,5 +695,32 @@ mod tests {
         assert_eq!(command("-", true), Some(Command::Zoom(1.0 / zoom::USER_ZOOM_STEP)), "⌘−");
         assert_eq!(command("_", true), Some(Command::Zoom(1.0 / zoom::USER_ZOOM_STEP)), "and with Shift");
         assert_eq!(command("0", true), Some(Command::Zoom(0.0)), "⌘0 is the way back");
+    }
+
+    /// The Dock menu lists the sessions waiting on you first, then the
+    /// working, then the idle, each group in the board's order; a session
+    /// on its way out is not offered.
+    #[test]
+    fn the_dock_menu_puts_whoever_waits_on_you_first() {
+        use crate::model::SessionInfo;
+        let s = |n: u32, p: Phase| SessionInfo::synthetic(n, &format!("S-{n}"), p);
+        let mut b = Board::new();
+        let infos = vec![s(1, Phase::Idle), s(2, Phase::Working), s(3, Phase::NeedsUser), s(4, Phase::Working), s(5, Phase::NeedsUser)];
+        let ids: Vec<String> = infos.iter().map(|i| i.session_id.clone()).collect();
+        b.model.apply(infos, Instant::now());
+        b.model.settle();
+        let order = |b: &Board| dock_lines(b).into_iter().map(|l| (l.id, l.phase)).collect::<Vec<_>>();
+        assert_eq!(
+            order(&b),
+            vec![
+                (ids[2].clone(), Phase::NeedsUser),
+                (ids[4].clone(), Phase::NeedsUser),
+                (ids[1].clone(), Phase::Working),
+                (ids[3].clone(), Phase::Working),
+                (ids[0].clone(), Phase::Idle),
+            ]
+        );
+        b.model.apply(Vec::new(), Instant::now());
+        assert!(dock_lines(&b).is_empty(), "nobody left, nothing to offer");
     }
 }

@@ -47,8 +47,11 @@ pub const SMALL: f32 = 11.;
 /// Seconds between the live tiles' waves of slides (#184).
 const LIVE_TILE_BEAT: f32 = 3.0;
 
+/// The accent a settings name stands for: one of the phone's twenty, or
+/// `system` for the one chosen in macOS's settings (nsh 0.10's
+/// `accent_color()`, followed live).
 pub fn accent_of(name: &str) -> Accent {
-    let find = |n: &str| Accent::ALL.into_iter().find(|a| a.name() == n);
+    let find = |n: &str| Accent::ALL.into_iter().chain([Accent::System]).find(|a| a.name() == n);
     find(name).or_else(|| find(DEFAULT_ACCENT)).unwrap_or(Accent::Orange)
 }
 
@@ -141,6 +144,7 @@ mod tests {
         for a in Accent::ALL {
             assert_eq!(accent_of(a.name()), a);
         }
+        assert_eq!(accent_of("system"), Accent::System);
         assert_eq!(accent_of("chartreuse"), Accent::Orange);
         assert_eq!(mode_of(BoardTheme::Dark), Mode::Dark);
         assert_eq!(mode_of(BoardTheme::Orange), Mode::Light);
