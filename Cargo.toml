@@ -9,9 +9,9 @@ license = "MIT"
 # Native Shell (#195): the window, its views and their motion are AppKit's
 # own, drawn by Core Animation, rather than gpui's, and the Metro pieces are
 # nsh-metro's, the design system rebuilt on it.
-nsh-core = { version = "0.10.0", features = ["svg"] }
-nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["svg"] }
-nsh-metro = { git = "https://github.com/JUSTIVE/nsh-metro", rev = "a451bd29ce5e568bcca8ac754157b233dd8a32e1" }
+nsh-core = { version = "0.10.1", features = ["svg"] }
+nsh-platform-macos = { version = "0.10.1", default-features = false, features = ["svg"] }
+nsh-metro = { git = "https://github.com/JUSTIVE/nsh-metro", rev = "8fb941642c7329caf365c816de0f5430f3dbc5d4" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
