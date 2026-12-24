@@ -292,15 +292,12 @@ fn fits(size: TileSize, columns: usize) -> TileSize {
 const GROUP_GAP: f32 = nsh_metro::tile::GROUP_GAP;
 const GROUP_HEADER: f32 = nsh_metro::tile::GROUP_HEADER;
 
-/// The most groups — pieces of work — a row holds, however wide the
-/// window (#178).
-const MAX_PER_ROW: usize = 4;
-
 /// How many groups `columns` small tiles wide stand side by side in `room`
-/// design px: as many as fit, never more than `MAX_PER_ROW`, and always one.
-pub fn groups_per_row(room: f32, columns: usize) -> usize {
+/// design px: as many as fit, never more than `most` — the settings'
+/// ceiling (#178, #287) — and always one.
+pub fn groups_per_row(room: f32, columns: usize, most: usize) -> usize {
     let (group, gap) = (group_width(columns), GROUP_GAP);
-    (((room + gap) / (group + gap)).floor() as usize).clamp(1, MAX_PER_ROW)
+    (((room + gap) / (group + gap)).floor() as usize).clamp(1, most.max(1))
 }
 
 /// How many small tiles wide the queue's one group is: as many as the
@@ -850,14 +847,14 @@ fn frame_of(b: &Board) -> Frame {
     let room = b.window.0 / zoom.max(0.1) - 2.0 * MARGIN;
     let groups = groups(&b.model, b.settings.agents());
     let columns = columns(&b.model, &groups);
-    frame_in(b.tab, room, columns, groups.len())
+    frame_in(b.tab, room, columns, groups.len(), b.settings.per_row())
 }
 
 /// [`frame_of`] from the measurements themselves: the window's `room` in
-/// design px, how many small tiles wide a board group is, and how many
-/// groups the board has.
-fn frame_in(tab: Tab, room: f32, columns: usize, groups: usize) -> Frame {
-    let per_row = groups_per_row(room, columns);
+/// design px, how many small tiles wide a board group is, how many groups
+/// the board has and the most a row may hold.
+fn frame_in(tab: Tab, room: f32, columns: usize, groups: usize, most: usize) -> Frame {
+    let per_row = groups_per_row(room, columns, most);
     if tab == Tab::Todo {
         // The queue stands **where the board stands** (#264): the same left
         // edge and the same width, so the pivot title does not move when
@@ -1525,7 +1522,7 @@ fn wrap_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::DEFAULT_AGENTS;
+    use crate::settings::{DEFAULT_AGENTS, DEFAULT_PER_ROW, PER_ROW_MAX, PER_ROW_MIN};
     use std::time::Instant;
 
     /// Three sessions in three different Warp tabs: the first two on one
@@ -1639,14 +1636,14 @@ mod tests {
     fn the_queue_stands_where_the_board_stands() {
         for room in [600.0_f32, 980.0, 2512.0] {
             for columns in [NARROW, WIDE] {
-                let board = frame_in(Tab::Start, room, columns, 12);
-                let queue = frame_in(Tab::Todo, room, columns, 12);
+                let board = frame_in(Tab::Start, room, columns, 12, DEFAULT_PER_ROW);
+                let queue = frame_in(Tab::Todo, room, columns, 12, DEFAULT_PER_ROW);
                 assert_eq!(queue.inset, board.inset, "{room}/{columns}: the two tabs share a left edge");
                 let board_row = board.per_row as f32 * group_width(columns) + (board.per_row - 1) as f32 * GROUP_GAP;
                 assert!(group_width(queue.columns) <= board_row + 0.5, "{room}/{columns}: the queue overruns the board's row");
                 assert_eq!(queue.per_row, 1, "one group to a row");
 
-                let empty = frame_in(Tab::Todo, room, columns, 0);
+                let empty = frame_in(Tab::Todo, room, columns, 0, DEFAULT_PER_ROW);
                 assert_eq!(empty.columns, queue.columns, "{room}/{columns}: an empty board does not narrow the queue");
                 assert_eq!(empty.inset, queue.inset);
             }
@@ -1857,11 +1854,30 @@ mod tests {
     #[test]
     fn groups_wrap_to_the_window_instead_of_running_off_it() {
         // One medium tile a group: 136 px and a 56 px gap each.
-        assert_eq!(groups_per_row(136.0, NARROW), 1);
-        assert_eq!(groups_per_row(136.0 * 3.0 + 56.0 * 2.0, NARROW), 3, "three fit exactly");
-        assert_eq!(groups_per_row(136.0 * 3.0 + 56.0 * 2.0 - 1.0, NARROW), 2);
-        assert_eq!(groups_per_row(20.0, WIDE), 1, "never none, however narrow");
-        assert_eq!(groups_per_row(10_000.0, NARROW), MAX_PER_ROW, "four pieces of work a row at most");
+        let most = DEFAULT_PER_ROW;
+        assert_eq!(groups_per_row(136.0, NARROW, most), 1);
+        assert_eq!(groups_per_row(136.0 * 3.0 + 56.0 * 2.0, NARROW, most), 3, "three fit exactly");
+        assert_eq!(groups_per_row(136.0 * 3.0 + 56.0 * 2.0 - 1.0, NARROW, most), 2);
+        assert_eq!(groups_per_row(20.0, WIDE, most), 1, "never none, however narrow");
+        assert_eq!(groups_per_row(10_000.0, NARROW, most), 4, "four pieces of work a row by default");
+    }
+
+    /// The settings' number is a ceiling (#287): a wide window holds that
+    /// many and no more, a narrower one wraps at what fits.
+    #[test]
+    fn the_groups_to_a_row_stop_at_the_setting_and_at_the_window() {
+        let row = |n: f32| 136.0 * n + 56.0 * (n - 1.0);
+        assert_eq!(groups_per_row(10_000.0, NARROW, PER_ROW_MAX), PER_ROW_MAX, "twelve when there is room");
+        assert_eq!(groups_per_row(10_000.0, NARROW, 7), 7);
+        assert_eq!(groups_per_row(row(5.0), NARROW, PER_ROW_MAX), 5, "a window that fits five holds five");
+        assert_eq!(groups_per_row(row(5.0), NARROW, PER_ROW_MIN), PER_ROW_MIN, "and the setting below that wins");
+
+        let mut b = board_with((1..=10).map(|i| bare(i, &format!("/w/{i}"))).collect());
+        b.window.0 = 10_000.0;
+        b.settings.per_row = 8;
+        assert_eq!(frame_of(&b).per_row, 8, "the board reads the setting");
+        b.settings.per_row = 99;
+        assert_eq!(frame_of(&b).per_row, PER_ROW_MAX, "held in range");
     }
 
     #[test]
@@ -2405,7 +2421,7 @@ mod tests {
         let wide = frame_of(&b);
         assert_eq!(wide.columns, WIDE, "an issue, a session and a pull request are three tiles' worth");
         let room = b.window.0 / b.layout.zoom - 2.0 * MARGIN;
-        assert_eq!(wide.per_row, groups_per_row(room, WIDE), "and the groups to a row are worked out again");
+        assert_eq!(wide.per_row, groups_per_row(room, WIDE, b.settings.per_row()), "and the groups to a row are worked out again");
         assert_eq!(wide.inset, centring(room, WIDE, 2, wide.per_row), "as is the centring");
     }
 

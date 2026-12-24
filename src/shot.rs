@@ -15,11 +15,11 @@
 //!
 //! ```text
 //! claudmagi --shot out.png [--sandbox N] [--panel settings|list|dev|inbox|search]
-//!                          [--theme white|orange|dark] [--wait MS]
+//!                          [--theme white|orange|dark] [--per-row N] [--wait MS]
 //! CLAUDMAGI_WINDOW=WxH sets the size, as for a normal run.
 //! ```
 //!
-//! `--theme` is applied without saving, so `settings.json` keeps the
+//! `--theme` and `--per-row` are applied without saving, so `settings.json` keeps the
 //! user's own.
 
 use std::path::PathBuf;
@@ -37,6 +37,8 @@ pub struct Plan {
     pub sandbox: Option<usize>,
     pub panel: Option<Which>,
     pub theme: Option<BoardTheme>,
+    /// The most groups to a row (#287), in place of the saved one.
+    pub per_row: Option<usize>,
     /// How long the board gets to settle (tiles turn in, the first poll
     /// lands) before it is drawn.
     pub wait: Duration,
@@ -66,8 +68,9 @@ pub fn parse(args: &[String]) -> Result<Option<Plan>, String> {
     let theme = value("--theme")
         .map(|t| BoardTheme::ALL.into_iter().find(|b| b.label().eq_ignore_ascii_case(&t)).ok_or(format!("--theme {t}: white, orange or dark")))
         .transpose()?;
+    let per_row = value("--per-row").map(|n| n.parse::<usize>().map_err(|_| format!("--per-row {n}: not a count"))).transpose()?;
     let wait = value("--wait").map(|w| w.parse::<u64>().map_err(|_| format!("--wait {w}: not milliseconds"))).transpose()?.unwrap_or(WAIT_MS);
-    Ok(Some(Plan { path: PathBuf::from(path), sandbox, panel, theme, wait: Duration::from_millis(wait) }))
+    Ok(Some(Plan { path: PathBuf::from(path), sandbox, panel, theme, per_row, wait: Duration::from_millis(wait) }))
 }
 
 pub fn set(plan: Plan) {
@@ -173,7 +176,8 @@ mod tests {
     #[test]
     fn a_shot_is_asked_for_by_its_flag_and_its_options_read() {
         assert_eq!(parse(&args("--list")), Ok(None));
-        let p = parse(&args("--shot a.png --sandbox 6 --panel settings --theme dark --wait 900")).unwrap().unwrap();
+        let p = parse(&args("--shot a.png --sandbox 6 --panel settings --theme dark --per-row 8 --wait 900")).unwrap().unwrap();
+        assert_eq!(p.per_row, Some(8));
         assert_eq!(p.path, PathBuf::from("a.png"));
         assert_eq!((p.sandbox, p.panel, p.theme), (Some(6), Some(Which::Settings), Some(BoardTheme::Dark)));
         assert_eq!(p.wait, Duration::from_millis(900));

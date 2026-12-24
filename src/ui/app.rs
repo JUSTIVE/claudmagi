@@ -111,6 +111,9 @@ fn stage_shot(ui: &Ui, plan: &crate::shot::Plan) {
             b.settings.theme = t;
             crate::ui::metro::sync(&b.settings);
         }
+        if let Some(n) = plan.per_row {
+            b.settings.per_row = n;
+        }
         if let Some(which) = plan.panel {
             panel::toggle(b, which);
         }

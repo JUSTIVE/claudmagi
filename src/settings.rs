@@ -111,6 +111,11 @@ pub struct Settings {
     pub agents: usize,
     /// What `newwork` on a queued ticket runs, and where (#265, #266, #267).
     pub newwork: NewWork,
+    /// The most groups — pieces of work — that stand side by side in a row
+    /// of the start screen (#287). A ceiling, not a count: a window too
+    /// narrow for them all wraps sooner. Read through
+    /// [`Settings::per_row`], which keeps a hand-edited file in range.
+    pub per_row: usize,
 }
 
 pub const DEFAULT_ACCENT: &str = "orange";
@@ -122,6 +127,12 @@ pub const AGENTS_MAX: usize = 16;
 /// Four small tiles fill one medium tile's room, so eight are two of them.
 pub const DEFAULT_AGENTS: usize = 8;
 
+/// Groups to a row at most (#287): four, what the board held before it was
+/// a setting (#178), up to twelve for a wide screen at a small zoom.
+pub const PER_ROW_MIN: usize = 4;
+pub const PER_ROW_MAX: usize = 12;
+pub const DEFAULT_PER_ROW: usize = 4;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -132,6 +143,7 @@ impl Default for Settings {
             dismissed: Vec::new(),
             agents: DEFAULT_AGENTS,
             newwork: NewWork::default(),
+            per_row: DEFAULT_PER_ROW,
         }
     }
 }
@@ -144,6 +156,11 @@ impl Settings {
     /// [`Settings::agents`] the field, held to [`AGENTS_MIN`]–[`AGENTS_MAX`].
     pub fn agents(&self) -> usize {
         self.agents.clamp(AGENTS_MIN, AGENTS_MAX)
+    }
+
+    /// [`Settings::per_row`] the field, held to [`PER_ROW_MIN`]–[`PER_ROW_MAX`].
+    pub fn per_row(&self) -> usize {
+        self.per_row.clamp(PER_ROW_MIN, PER_ROW_MAX)
     }
 
     pub fn load() -> Self {
@@ -179,6 +196,7 @@ mod tests {
             dismissed: vec!["https://github.com/o/r/pull/7".into()],
             agents: 12,
             newwork: NewWork::default(),
+            per_row: 9,
         };
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
@@ -195,6 +213,11 @@ mod tests {
         assert_eq!(wild.agents(), AGENTS_MIN, "a hand-edited file is held in range");
         let wild: Settings = serde_json::from_str(r#"{"agents":99}"#).unwrap();
         assert_eq!(wild.agents(), AGENTS_MAX);
+        assert_eq!(partial.per_row(), DEFAULT_PER_ROW, "a file written before #287 keeps four to a row");
+        let wild: Settings = serde_json::from_str(r#"{"per_row":1}"#).unwrap();
+        assert_eq!(wild.per_row(), PER_ROW_MIN);
+        let wild: Settings = serde_json::from_str(r#"{"per_row":40}"#).unwrap();
+        assert_eq!(wild.per_row(), PER_ROW_MAX);
         // The views that went (#183) open on the default, and the rest of
         // the file still counts.
         for gone in ["circuit", "blob", "nonsense"] {

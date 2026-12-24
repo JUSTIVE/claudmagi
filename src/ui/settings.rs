@@ -1,10 +1,11 @@
 //! Settings panel (⌘, or the settings button): board background, Metro
-//! accent, UI size and how many subagent tiles a session shows.
+//! accent, UI size, how many groups stand in a row and how many subagent
+//! tiles a session shows.
 
 use nsh_core::prelude::*;
 use nsh_metro::{Accent, Mode, Theme, label, palette, radio_button, slider, text_box};
 
-use crate::settings::{AGENTS_MAX, AGENTS_MIN, BoardTheme};
+use crate::settings::{AGENTS_MAX, AGENTS_MIN, BoardTheme, PER_ROW_MAX, PER_ROW_MIN};
 use crate::ui::metro;
 use crate::ui::panel::{Which, button, flyout, hint, section};
 use crate::ui::state::{Board, Ui};
@@ -13,6 +14,8 @@ use crate::zoom;
 const ZOOM_PRESETS: [f32; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
 /// One block of small tiles, two, three, four.
 const AGENT_PRESETS: [usize; 4] = [4, 8, 12, 16];
+/// Groups to a row (#287): the old four, and on up to twelve.
+const PER_ROW_PRESETS: [usize; 4] = [4, 6, 8, 12];
 /// The twenty accents as a 10 × 2 grid of swatches, the way the phone's
 /// accent picker laid them out as tiles.
 const SWATCH: f32 = 26.0;
@@ -58,6 +61,23 @@ pub fn set_agents(b: &mut Board, n: usize) {
     let n = n.clamp(AGENTS_MIN, AGENTS_MAX);
     if b.settings.agents != n {
         b.settings.agents = n;
+        b.settings.save();
+    }
+}
+
+/// Groups-to-a-row ceiling ↔ slider position (0–1), one step per group.
+fn per_row_to_unit(n: usize) -> f32 {
+    (n.clamp(PER_ROW_MIN, PER_ROW_MAX) - PER_ROW_MIN) as f32 / (PER_ROW_MAX - PER_ROW_MIN) as f32
+}
+
+fn unit_to_per_row(v: f32) -> usize {
+    PER_ROW_MIN + (v.clamp(0.0, 1.0) * (PER_ROW_MAX - PER_ROW_MIN) as f32).round() as usize
+}
+
+pub fn set_per_row(b: &mut Board, n: usize) {
+    let n = n.clamp(PER_ROW_MIN, PER_ROW_MAX);
+    if b.settings.per_row != n {
+        b.settings.per_row = n;
         b.settings.save();
     }
 }
@@ -162,6 +182,19 @@ fn body(ui: &Ui) -> AnyElement {
         .header(move || SharedString::from(format!("{} per session", agents_now.get())))
         .on_change(move |v| set.update(|b| set_agents(b, unit_to_agents(v))));
 
+    // The most groups to a row (#287). A ceiling: the header says so,
+    // because on a window that fits fewer the board shows fewer.
+    let mut per_row_presets = view().flex_row().flex_wrap().gap(px(4.));
+    for n in PER_ROW_PRESETS {
+        let (on, set) = (ui.memo(move |b| b.settings.per_row() == n), ui.clone());
+        per_row_presets =
+            per_row_presets.child(button(n.to_string(), move || on.get(), move || set.update(|b| set_per_row(b, n))));
+    }
+    let (per_row_now, set) = (ui.memo(|b| b.settings.per_row()), ui.clone());
+    let per_row_slider = slider(move || per_row_to_unit(per_row_now.get()))
+        .header(move || SharedString::from(format!("up to {} a row", per_row_now.get())))
+        .on_change(move |v| set.update(|b| set_per_row(b, unit_to_per_row(v))));
+
     // The way back for anything put away by hand (#194). Only when there is
     // something to bring back.
     let put_away = {
@@ -258,6 +291,12 @@ fn body(ui: &Ui) -> AnyElement {
                 .child(label(current).text_size(px(metro::BODY)).text_color(move || palette().accent)),
         )
         .child(section("ui size").child(zoom_slider).child(presets))
+        .child(
+            section("groups per row")
+                .child(per_row_slider)
+                .child(per_row_presets)
+                .child(hint("fewer when the window is narrower")),
+        )
         .child(section("subagent tiles").child(agents_slider).child(agent_presets))
         .child(linear)
         .child(put_away)
@@ -289,6 +328,15 @@ mod tests {
         let hash = BUILD.strip_suffix('+').unwrap_or(BUILD);
         assert_eq!(hash.len(), 6, "{BUILD}");
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{BUILD}");
+    }
+
+    #[test]
+    fn per_row_slider_steps_through_every_count() {
+        assert_eq!(unit_to_per_row(0.0), PER_ROW_MIN);
+        assert_eq!(unit_to_per_row(1.0), PER_ROW_MAX);
+        for n in PER_ROW_MIN..=PER_ROW_MAX {
+            assert_eq!(unit_to_per_row(per_row_to_unit(n)), n);
+        }
     }
 
     #[test]
