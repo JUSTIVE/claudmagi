@@ -14,23 +14,27 @@
 //!    a PR it merely read about in another repo.
 //!
 //! State comes from `gh`. The fetching happens on a worker thread rather than
-//! inside `snapshot()`: a `gh pr view` takes about a second, and a board with
-//! ten PRs on it would otherwise turn the one-second session poll into a
-//! twenty-second one. The board reads whatever the cache holds and fills in as
-//! answers land. (#64)
+//! inside `snapshot()`: an ask takes about a second, and the board would
+//! otherwise wait on it. The board reads whatever the cache holds and fills in
+//! as answers land. (#64)
+//!
+//! One ask covers every pull request of a repository that is due, in one
+//! GraphQL query (#288). It was a `gh pr view` each, three at a time, and a
+//! board of twenty-five crepe pull requests spent GitHub's whole hour — the
+//! hour the person's own sessions share — in well under one.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How soon `gh` is asked about a pull request again, by what it last said
 /// (#247).
 ///
 /// It was one number for all of them, and that was one number too few. A
-/// board of thirteen refreshes in four seconds — three workers, a second a
-/// call — so what you wait for is never the asking, it is the gap between
+/// whole repository's pull requests come back in one ask of about a second
+/// (#288), so what you wait for is never the asking, it is the gap between
 /// asks. And the same gap is wrong at both ends: a minute is an age to a
 /// pull request whose checks are running right now, and a waste on one that
 /// merged an hour ago and will never say anything else.
@@ -91,9 +95,14 @@ fn again_after(pr: Option<&Pr>) -> Duration {
         },
     }
 }
-/// Workers fetching in parallel. A `gh pr view` is a second of waiting on the
-/// network, so a board with ten PRs fills in three seconds instead of twelve.
-const WORKERS: usize = 3;
+/// The most pull requests one ask carries. A query is priced by what it
+/// asks for, and fifty with their checks is still a handful of points.
+const BATCH: usize = 50;
+/// How long the pool keeps quiet after GitHub says it is asking too much
+/// (#288), doubling each time it says so again, up to the ceiling. Asking
+/// again sooner is what keeps a secondary limit from ever lifting.
+const LIMITED: Duration = Duration::from_secs(60);
+const LIMITED_MAX: Duration = Duration::from_secs(15 * 60);
 /// PRs kept per session, newest first. A ticket can have several (#63),
 /// but a transcript that has wandered past this many is no longer
 /// describing one lane's work.
@@ -526,134 +535,98 @@ pub fn tail(path: &Path, bytes: u64) -> Option<String> {
     Some(text)
 }
 
-/// Asks `gh` for one PR. `None` when `gh` is missing, unauthenticated, or the
-/// PR is gone — all of which simply mean "no connector".
-pub fn fetch(id: &PrRef) -> Option<Pr> {
+/// What one ask about a repository's pull requests came back with (#288).
+#[derive(Debug)]
+pub enum Batch {
+    /// Every number asked about, with its pull request, or `None` where
+    /// the repository has no such one.
+    Answered(HashMap<u32, Option<Pr>>),
+    /// GitHub said the board is asking too much. Nothing is known now that
+    /// was not known before, and the pool goes quiet for a while.
+    Limited,
+    /// `gh` missing, unauthenticated, offline, or an answer that did not
+    /// read: no connector, which is not an error the board shows (#58).
+    Failed,
+}
+
+/// What the board needs to know about one pull request, in GraphQL. The
+/// merge queue (#231) and the default branch (#220) come in the same
+/// answer rather than in a call each.
+const FIELDS: &str = "fragment F on PullRequest{number title state isDraft reviewDecision baseRefName \
+reviewRequests(first:1){totalCount} autoMergeRequest{enabledAt} mergeQueueEntry{position} \
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename \
+...on CheckRun{status conclusion} ...on StatusContext{state}}}}}}}}";
+
+/// One query for all of `numbers`, each under its own alias.
+pub fn batch_query(numbers: &[u32]) -> String {
+    let asks: String = numbers.iter().map(|n| format!("p{n}:pullRequest(number:{n}){{...F}} ")).collect();
+    format!("query($o:String!,$r:String!){{repository(owner:$o,name:$r){{defaultBranchRef{{name}} {asks}}}}} {FIELDS}")
+}
+
+/// Asks GitHub about `numbers` in `repo`, all at once.
+pub fn fetch_many(repo: &str, numbers: &[u32]) -> Batch {
+    let Some((owner, name)) = repo.split_once('/') else { return Batch::Failed };
     let out = Command::new("gh")
-        .args([
-            "pr",
-            "view",
-            &id.number.to_string(),
-            "-R",
-            &id.repo,
-            "--json",
-            "number,title,state,isDraft,reviewDecision,reviewRequests,baseRefName,autoMergeRequest,statusCheckRollup",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .args(["api", "graphql", "-f", &format!("query={}", batch_query(numbers))])
+        .args(["-f", &format!("o={owner}"), "-f", &format!("r={name}")])
+        .stdin(Stdio::null())
+        .output();
+    let Ok(out) = out else { return Batch::Failed };
+    // Not the exit status: a number the repository does not have fails the
+    // whole command, while the answer still carries every other one.
+    read_batch(repo, numbers, &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
+}
+
+/// [`fetch_many`]'s answer as pull requests.
+pub fn read_batch(repo: &str, numbers: &[u32], stdout: &str, stderr: &str) -> Batch {
+    let doc = serde_json::from_str::<serde_json::Value>(stdout).ok();
+    let typed_limit = doc.as_ref().and_then(|d| d.get("errors")).and_then(|e| e.as_array()).is_some_and(|errors| {
+        errors.iter().any(|e| e.get("type").and_then(|t| t.as_str()) == Some("RATE_LIMITED"))
+    });
+    // `gh` puts GitHub's own words on stderr: the hourly budget ("API rate
+    // limit already exceeded") and the per-minute one ("secondary rate
+    // limit") both say it.
+    if typed_limit || stderr.to_ascii_lowercase().contains("rate limit") {
+        return Batch::Limited;
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let mut pr = parse_pr(id, &v);
-    pr.stacked = stacked(&id.repo, v.get("baseRefName").and_then(|b| b.as_str()).unwrap_or_default());
-    pr.queued = matches!(pr.state, State::Open) && in_queue(&id.repo, id.number);
-    Some(pr)
-}
-
-/// Whether the repository has this pull request in its merge queue (#231).
-///
-/// `gh pr view` does not carry it, and asking GitHub per pull request would
-/// be a call each; the repository's queue is one call that answers for all
-/// of them, kept for [`WAITING`] — a pull request sits in a queue for
-/// minutes, so this is the one thing on a moving pull request that does not
-/// need the moving pace (#247).
-fn in_queue(repo: &str, number: u32) -> bool {
-    static QUEUES: OnceLock<Mutex<HashMap<String, (Instant, HashSet<u32>)>>> = OnceLock::new();
-    let cache = QUEUES.get_or_init(Mutex::default);
-    let fresh = {
-        let seen = cache.lock().unwrap_or_else(|e| e.into_inner());
-        seen.get(repo).filter(|(at, _)| at.elapsed() < WAITING).map(|(_, q)| q.clone())
+    let Some(found) = doc.as_ref().and_then(|d| d.pointer("/data/repository")).filter(|r| r.is_object()) else {
+        return Batch::Failed;
     };
-    let queue = match fresh {
-        Some(q) => q,
-        None => {
-            let q = merge_queue(repo).unwrap_or_default();
-            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_string(), (Instant::now(), q.clone()));
-            q
-        }
-    };
-    queue.contains(&number)
-}
-
-/// The numbers in a repository's merge queue, or `None` when `gh` could not
-/// say. A repository with no queue answers `null`, which is an empty one.
-fn merge_queue(repo: &str) -> Option<HashSet<u32>> {
-    let (owner, name) = repo.split_once('/')?;
-    let out = Command::new("gh")
-        .args([
-            "api",
-            "graphql",
-            "-f",
-            "query=query($o:String!,$r:String!){repository(owner:$o,name:$r){mergeQueue{entries(first:100){nodes{pullRequest{number}}}}}}",
-            "-f",
-            &format!("o={owner}"),
-            "-f",
-            &format!("r={name}"),
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    Some(queue_numbers(&v))
-}
-
-/// The pull request numbers in the answer to the merge-queue query.
-pub fn queue_numbers(v: &serde_json::Value) -> HashSet<u32> {
-    v.get("data")
-        .and_then(|d| d.get("repository"))
-        .and_then(|r| r.get("mergeQueue"))
-        .and_then(|q| q.get("entries"))
-        .and_then(|e| e.get("nodes"))
-        .and_then(|n| n.as_array())
-        .map(|nodes| {
-            nodes
-                .iter()
-                .filter_map(|n| n.get("pullRequest")?.get("number")?.as_u64())
-                .map(|n| n as u32)
-                .collect()
+    let default = found.pointer("/defaultBranchRef/name").and_then(|n| n.as_str());
+    let answered = numbers
+        .iter()
+        .map(|&number| {
+            let pr = found.get(format!("p{number}")).filter(|node| node.is_object()).map(|node| {
+                let id = PrRef { repo: repo.to_string(), number };
+                let mut pr = parse_pr(&id, &as_view(node));
+                // Stacked when it is based on anything but the branch the
+                // repository opens pull requests against (#220); unknown is
+                // not stacked.
+                let base = node.get("baseRefName").and_then(|b| b.as_str()).unwrap_or_default();
+                pr.stacked = !base.is_empty() && default.is_some_and(|d| d != base);
+                pr.queued = matches!(pr.state, State::Open) && node.get("mergeQueueEntry").is_some_and(|q| !q.is_null());
+                pr
+            });
+            (number, pr)
         })
-        .unwrap_or_default()
+        .collect();
+    Batch::Answered(answered)
 }
 
-/// Whether a pull request based on `base` is stacked on another one: it is,
-/// when `base` is not the branch this repository opens pull requests
-/// against (#220). Asking GitHub for the parent itself would be a call per
-/// pull request; the default branch is one call per repository, kept for
-/// the life of the process, and in a stack the branch underneath is always
-/// somebody else's pull request.
-fn stacked(repo: &str, base: &str) -> bool {
-    if base.is_empty() {
-        return false;
+/// A GraphQL pull request in the shape `gh pr view --json` gives, which is
+/// what [`parse_pr`] reads.
+fn as_view(node: &serde_json::Value) -> serde_json::Value {
+    let mut view = node.clone();
+    let checks = node
+        .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let asked = node.pointer("/reviewRequests/totalCount").and_then(|n| n.as_u64()).unwrap_or(0);
+    if let Some(map) = view.as_object_mut() {
+        map.insert("statusCheckRollup".into(), checks);
+        map.insert("reviewRequests".into(), serde_json::json!(vec![serde_json::json!({}); asked.min(1) as usize]));
     }
-    static DEFAULTS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-    let cache = DEFAULTS.get_or_init(Mutex::default);
-    let known = cache.lock().unwrap_or_else(|e| e.into_inner()).get(repo).cloned();
-    let default = match known {
-        Some(d) => d,
-        None => {
-            let found = default_branch(repo);
-            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_string(), found.clone());
-            found
-        }
-    };
-    // Unknown is not stacked: a repository `gh` cannot answer for is better
-    // read as an ordinary pull request than hidden from the person.
-    default.is_some_and(|d| d != base)
-}
-
-fn default_branch(repo: &str) -> Option<String> {
-    let out = Command::new("gh")
-        .args(["repo", "view", repo, "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!name.is_empty()).then_some(name)
+    view
 }
 
 fn parse_pr(id: &PrRef, v: &serde_json::Value) -> Pr {
@@ -723,29 +696,98 @@ struct Shared {
     seen: Mutex<HashMap<PrRef, (Option<Pr>, Instant)>>,
     /// Claimed by a worker right now, so the pool never fetches one twice.
     inflight: Mutex<HashSet<PrRef>>,
+    /// Quiet until then, after GitHub said the board asks too much, and
+    /// how long the last quiet was (#288).
+    quiet: Mutex<Option<(Instant, Duration)>>,
 }
 
 impl Shared {
-    /// Claims the next ref that has never been answered, or whose answer went
-    /// stale. Claiming and testing happen under the same lock so two workers
-    /// cannot pick the same one.
-    fn claim(&self) -> Option<PrRef> {
+    /// Claims one ask's worth: every pull request of one repository that
+    /// has never been answered or whose answer went stale, and riding along
+    /// the open ones of that repository that will be due soon (#288). Never
+    /// asked comes first: a pull request the board has nothing at all for
+    /// is one the board is quietly lying about (#112). Nothing while GitHub
+    /// has the board keeping quiet. Claiming and testing happen under the
+    /// same lock so two askers cannot pick the same one.
+    fn claim(&self) -> Option<Vec<PrRef>> {
+        if self.quiet.lock().ok()?.is_some_and(|(until, _)| Instant::now() < until) {
+            return None;
+        }
         let wanted = self.wanted.lock().ok()?;
         let seen = self.seen.lock().ok()?;
         let mut inflight = self.inflight.lock().ok()?;
         let now = Instant::now();
         let standing = |id: &PrRef| ask(seen.get(id), inflight.contains(id), now);
-        // Never asked comes first: a pull request the board has nothing at
-        // all for is one the board is quietly lying about (#112).
-        let id = wanted
+        let first = wanted
             .iter()
             .find(|id| standing(id) == Ask::Unasked)
-            .or_else(|| wanted.iter().find(|id| standing(id) == Ask::Stale))
-            .cloned()?;
-        inflight.insert(id.clone());
-        Some(id)
+            .or_else(|| wanted.iter().find(|id| standing(id) == Ask::Stale))?;
+        let repo = first.repo.clone();
+        let due = |id: &&PrRef| matches!(standing(id), Ask::Unasked | Ask::Stale);
+        // Asked now for nothing extra: anything still open that has waited
+        // out the quickest pace would be its own ask a few seconds later.
+        let soon = |id: &&PrRef| {
+            standing(id) == Ask::Fresh
+                && seen.get(*id).is_some_and(|(pr, at)| {
+                    now.duration_since(*at) >= MOVING && pr.as_ref().is_some_and(|p| !matches!(p.state, State::Merged | State::Closed))
+                })
+        };
+        let mut batch: Vec<PrRef> = Vec::new();
+        for id in wanted.iter().filter(|id| id.repo == repo).filter(due).chain(wanted.iter().filter(|id| id.repo == repo).filter(soon)) {
+            if batch.len() == BATCH {
+                break;
+            }
+            if !batch.contains(id) {
+                batch.push(id.clone());
+            }
+        }
+        inflight.extend(batch.iter().cloned());
+        Some(batch)
     }
 
+    /// Takes one ask's answer. A failed ask keeps what was known — a tile
+    /// that had its pull request does not lose it because GitHub would not
+    /// say this once — and marks what was never answered as unanswered
+    /// (#112). Told it asks too much, the pool keeps quiet (#288).
+    fn take(&self, asked: Vec<PrRef>, batch: Batch) {
+        let now = Instant::now();
+        if let Ok(mut quiet) = self.quiet.lock() {
+            *quiet = match &batch {
+                Batch::Limited => {
+                    let wait = quiet.map_or(LIMITED, |(_, last)| (last * 2).min(LIMITED_MAX));
+                    Some((now + wait, wait))
+                }
+                Batch::Answered(_) => None,
+                Batch::Failed => *quiet,
+            };
+        }
+        if let Ok(mut seen) = self.seen.lock() {
+            for id in &asked {
+                let pr = match &batch {
+                    Batch::Answered(found) => found.get(&id.number).cloned().flatten(),
+                    Batch::Limited | Batch::Failed => seen.get(id).and_then(|(pr, _)| pr.clone()),
+                };
+                seen.insert(id.clone(), (pr, now));
+            }
+        }
+        if let Ok(mut inflight) = self.inflight.lock() {
+            for id in &asked {
+                inflight.remove(id);
+            }
+        }
+    }
+
+    /// Asks once: claims, fetches, takes. False when nothing was due.
+    fn step(&self) -> bool {
+        let Some(asked) = self.claim() else { return false };
+        let Some(repo) = asked.first().map(|id| id.repo.clone()) else { return false };
+        let numbers: Vec<u32> = asked.iter().map(|id| id.number).collect();
+        let answer = fetch_many(&repo, &numbers);
+        self.take(asked, answer);
+        true
+    }
+
+    #[cfg(test)]
     fn store(&self, id: PrRef, pr: Option<Pr>) {
         if let Ok(mut seen) = self.seen.lock() {
             seen.insert(id.clone(), (pr, Instant::now()));
@@ -893,10 +935,7 @@ impl Tracker {
 
     /// Fetches on this thread until nothing is left to claim.
     fn drain(&self) {
-        while let Some(id) = self.shared.claim() {
-            let got = fetch(&id);
-            self.shared.store(id, got);
-        }
+        while self.shared.step() {}
     }
 
     /// What the pool is watching, for the guard that this is the whole
@@ -912,20 +951,16 @@ impl Tracker {
             return;
         }
         *started = true;
-        for _ in 0..WORKERS {
-            let shared = Arc::clone(&self.shared);
-            std::thread::spawn(move || {
-                loop {
-                    match shared.claim() {
-                        Some(id) => {
-                            let got = fetch(&id);
-                            shared.store(id, got);
-                        }
-                        None => std::thread::sleep(IDLE),
-                    }
+        // One asker: an ask covers a whole repository, so a second one
+        // would only ask GitHub the same thing again (#288).
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            loop {
+                if !shared.step() {
+                    std::thread::sleep(IDLE);
                 }
-            });
-        }
+            }
+        });
     }
 }
 
@@ -1275,24 +1310,16 @@ mod tests {
     }
 
     /// A pull request in the merge queue is on its way in by itself: the
-    /// board says `merging` and asks nothing of anybody (#231). One call
-    /// for the repository answers for every pull request in it.
+    /// board says `merging` and asks nothing of anybody (#231). The one ask
+    /// for the repository says so for each of them (#288).
     #[test]
     fn the_merge_queue_answers_for_the_whole_repository() {
-        let answer = serde_json::json!({
-            "data": {"repository": {"mergeQueue": {"entries": {"nodes": [
-                {"pullRequest": {"number": 11376}},
-                {"pullRequest": {"number": 11463}},
-            ]}}}}
-        });
-        let queue = queue_numbers(&answer);
-        assert!(queue.contains(&11376) && queue.contains(&11463));
-        assert!(!queue.contains(&11464));
-
-        // A repository with no queue answers null, which is an empty queue
-        // rather than an error.
-        assert!(queue_numbers(&serde_json::json!({"data": {"repository": {"mergeQueue": null}}})).is_empty());
-        assert!(queue_numbers(&serde_json::json!({})).is_empty());
+        let answer = r#"{"data":{"repository":{"defaultBranchRef":{"name":"develop"},
+          "p11376":{"number":11376,"title":"a","state":"OPEN","isDraft":false,"baseRefName":"develop","mergeQueueEntry":{"position":1}},
+          "p11464":{"number":11464,"title":"b","state":"OPEN","isDraft":false,"baseRefName":"develop","mergeQueueEntry":null}}}}"#;
+        let Batch::Answered(found) = read_batch("o/r", &[11376, 11464], answer, "") else { panic!("an answer") };
+        assert!(found[&11376].as_ref().is_some_and(|p| p.queued));
+        assert!(found[&11464].as_ref().is_some_and(|p| !p.queued));
 
         // The look it wears: in the queue beats the checks, because the
         // checks running are the queue's own and it takes the pull request
@@ -1304,6 +1331,106 @@ mod tests {
         assert_eq!(Pr { state: State::Merged, ..base.clone() }.look(), Look::Merged);
         assert_eq!(Pr { queued: false, ..base.clone() }.look(), Look::Open);
         assert_eq!(Look::Merging.short(), "MERGING");
+    }
+
+    /// One ask for a repository's pull requests reads back as each of them
+    /// (#288): checks, review requests, auto-merge and a stack from the
+    /// default branch in the same answer, and a number the repository does
+    /// not have as nothing rather than as a failed ask.
+    #[test]
+    fn one_ask_answers_for_every_pull_request_in_it() {
+        let query = batch_query(&[7, 9]);
+        assert!(query.contains("p7:pullRequest(number:7){...F}") && query.contains("p9:pullRequest(number:9){...F}"));
+        assert!(query.contains("fragment F on PullRequest") && query.contains("defaultBranchRef"));
+
+        let answer = r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},
+          "p7":{"number":7,"title":"seven","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","baseRefName":"feature",
+                "reviewRequests":{"totalCount":2},"autoMergeRequest":{"enabledAt":"x"},"mergeQueueEntry":null,
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[
+                  {"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"},
+                  {"__typename":"CheckRun","status":"IN_PROGRESS","conclusion":null},
+                  {"__typename":"StatusContext","state":"FAILURE"}]}}}}]}},
+          "p9":null}},
+          "errors":[{"type":"NOT_FOUND","message":"Could not resolve to a PullRequest with the number of 9."}]}"#;
+        let Batch::Answered(found) = read_batch("o/r", &[7, 9], answer, "gh: Could not resolve to a PullRequest") else {
+            panic!("a missing number is not a failed ask")
+        };
+        let seven = found[&7].clone().expect("seven is there");
+        assert_eq!((seven.passed, seven.pending, seven.failed), (1, 1, 1));
+        assert!(seven.approved && seven.asked && seven.auto);
+        assert!(seven.stacked, "based on a branch that is not the default one");
+        assert_eq!(seven.title, "seven");
+        assert_eq!(found.get(&9), Some(&None), "asked, and the repository has no such pull request");
+
+        let bare = r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},
+          "p7":{"number":7,"title":"t","state":"MERGED","isDraft":false,"baseRefName":"main","reviewRequests":{"totalCount":0},
+                "autoMergeRequest":null,"mergeQueueEntry":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}}}}"#;
+        let Batch::Answered(found) = read_batch("o/r", &[7], bare, "") else { panic!("an answer") };
+        let seven = found[&7].clone().expect("seven");
+        assert_eq!(seven.state, State::Merged);
+        assert!(!seven.stacked && !seven.asked && !seven.auto && seven.passed == 0);
+
+        // Told it is asking too much, in either of GitHub's words.
+        assert!(matches!(read_batch("o/r", &[7], "", "GraphQL: API rate limit already exceeded for user ID 1."), Batch::Limited));
+        assert!(matches!(read_batch("o/r", &[7], "", "You have exceeded a secondary rate limit."), Batch::Limited));
+        let typed = r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}"#;
+        assert!(matches!(read_batch("o/r", &[7], typed, ""), Batch::Limited));
+        // A title is not GitHub talking.
+        let titled = r#"{"data":{"repository":{"p7":{"number":7,"title":"Respect the rate limit","state":"OPEN","isDraft":false}}}}"#;
+        assert!(matches!(read_batch("o/r", &[7], titled, ""), Batch::Answered(_)));
+        assert!(matches!(read_batch("o/r", &[7], "", "gh: command not found"), Batch::Failed));
+        assert!(matches!(read_batch("o/r", &[7], r#"{"data":{"repository":null}}"#, ""), Batch::Failed));
+    }
+
+    /// A failed ask does not take away what the board knew (#288): a tile
+    /// keeps its pull request through a rate limit, and the pool keeps
+    /// quiet — longer each time GitHub says so again, and not at all once
+    /// it answers.
+    #[test]
+    fn a_rate_limit_keeps_what_was_known_and_quiets_the_board() {
+        let id = |n: u32| PrRef { repo: "o/r".into(), number: n };
+        let shared = Shared::default();
+        *shared.wanted.lock().expect("a fresh lock") = vec![id(1), id(2)];
+        let asked = shared.claim().expect("both never asked");
+        assert_eq!(asked, vec![id(1), id(2)], "one ask for the whole repository");
+        let mut found = HashMap::new();
+        found.insert(1, Some(Pr::synthetic(1, Look::Open)));
+        found.insert(2, None);
+        shared.take(asked, Batch::Answered(found));
+        assert!(shared.quiet.lock().expect("lock").is_none());
+
+        // Due again, and GitHub says no.
+        let old = Instant::now().checked_sub(Duration::from_secs(3600)).expect("a past");
+        for (_, at) in shared.seen.lock().expect("lock").values_mut() {
+            *at = old;
+        }
+        let asked = shared.claim().expect("stale");
+        shared.take(asked, Batch::Limited);
+        let seen = shared.seen.lock().expect("lock").clone();
+        assert!(seen[&id(1)].0.is_some(), "the tile keeps its pull request");
+        assert!(seen[&id(2)].0.is_none());
+        let (_, wait) = shared.quiet.lock().expect("lock").expect("quiet");
+        assert_eq!(wait, LIMITED);
+        assert!(shared.claim().is_none(), "and asks nothing while quiet");
+
+        // Said again: twice as long, never past the ceiling.
+        shared.take(vec![], Batch::Limited);
+        assert_eq!(shared.quiet.lock().expect("lock").expect("quiet").1, LIMITED * 2);
+        for _ in 0..10 {
+            shared.take(vec![], Batch::Limited);
+        }
+        assert_eq!(shared.quiet.lock().expect("lock").expect("quiet").1, LIMITED_MAX);
+        shared.take(vec![], Batch::Answered(HashMap::new()));
+        assert!(shared.quiet.lock().expect("lock").is_none(), "an answer ends it");
+
+        // A failed ask (no `gh`) keeps answers too, and marks the never
+        // answered as unanswered (#112) without quieting anything.
+        let fresh = Shared::default();
+        *fresh.wanted.lock().expect("lock") = vec![id(3)];
+        let asked = fresh.claim().expect("never asked");
+        fresh.take(asked, Batch::Failed);
+        assert!(matches!(fresh.seen.lock().expect("lock").get(&id(3)), Some((None, _))));
+        assert!(fresh.quiet.lock().expect("lock").is_none());
     }
 
     #[test]
@@ -1417,7 +1544,7 @@ mod tests {
             seen.insert(id(1), (Some(pr(1, State::Merged, 0)), then));
             seen.insert(id(2), (Some(pr(2, State::Open, 3)), then));
         }
-        assert_eq!(shared.claim(), Some(id(2)), "the one still working is the one to ask about");
+        assert_eq!(shared.claim(), Some(vec![id(2)]), "the one still working is the one to ask about, and the merged one does not ride along");
         assert_eq!(shared.claim(), None, "and the one that landed is left alone");
     }
 }

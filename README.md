@@ -118,7 +118,7 @@ the session through `claude://code/continue?session=<CLAUDE_CODE_HOST_SESSION_ID
 Pull requests: a session's PR is read out of its own transcript — the last
 `github.com/<owner>/<repo>/pull/<n>` inside a message body whose repo matches
 the checkout's `origin`. `cwd → branch` cannot do this job when several
-sessions share one checkout. State comes from `gh pr view` on a small pool of worker threads — never inside
+sessions share one checkout. State comes from `gh api graphql` on a worker thread — one query per repository for every pull request of it that is due, and a minute's quiet (doubling, up to fifteen) when GitHub says the board asks too much, keeping what it last said (#288); never inside
 the session poll — and it is what a pull request's tile or floor is painted in:
 draft, open, failing, merged, closed, with CI still running and review signed
 off said on top.
