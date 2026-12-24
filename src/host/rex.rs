@@ -204,11 +204,23 @@ fn app_for(text: &str, place: &Place) -> Option<String> {
 
 /// `rex` with the one flag every call here needs: the board looks at a
 /// server, it never starts one.
+///
+/// Nor does it ask from inside any one session. A board launched from a
+/// shell in a Rex block (`open` passes the shell's environment on) carries
+/// that block's `REX_BLOCK`, and the CLI then looks blocks up only in that
+/// block's session: every other session's block is "not found", so its tab
+/// never opens (#289).
 fn rex() -> Option<Command> {
     let mut cmd = Command::new(bin()?);
     cmd.arg("--autostart=false");
+    for var in SCOPING {
+        cmd.env_remove(var);
+    }
     Some(cmd)
 }
+
+/// What a shell in a Rex block is given that narrows the CLI to one session.
+const SCOPING: [&str; 2] = ["REX_BLOCK", "REX_SESSION"];
 
 /// Every Rex session's blocks, as a block → window map. `None` when there is
 /// nothing to ask or the ask failed, which is not the same as no blocks.
@@ -299,6 +311,21 @@ mod tests {
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// The board asks across every session, even when it was launched from
+    /// a shell inside one (#289).
+    #[test]
+    fn the_board_asks_rex_from_no_session_of_its_own() {
+        let Some(cmd) = rex() else { return };
+        let removed: Vec<&str> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .filter_map(|(k, _)| k.to_str())
+            .collect();
+        for var in SCOPING {
+            assert!(removed.contains(&var), "{var} must not reach the CLI");
+        }
     }
 
     /// Rex's own mark in the environment is the block id; `TERM_PROGRAM=rex`
